@@ -203,6 +203,10 @@ contract DistributionManagerTimelockTest is Test {
         assertEq(address(dm.strategies(0)), i.distributionStrategy, "strategy unchanged");
     }
 
+    function test_DeployerAdvertisesConfigDelaySupport() public view {
+        assertTrue(deployer.supportsConfigDelay());
+    }
+
     function test_DeployWithDelay_AboveMaxReverts() public {
         uint256 tooLong = 91 days;
         vm.expectRevert(AbstractDistributionManager.InvalidConfigDelay.selector);

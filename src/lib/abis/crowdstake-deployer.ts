@@ -21,6 +21,10 @@ import { parseAbi } from "viem";
  */
 export const deployerAbi = parseAbi([
   "function deploy((address owner, uint256 cycleLength, string tokenName, string tokenSymbol, uint256 maxVotingPoints, bytes32 salt, uint8 registryKind, address[] initialRecipients, uint256 proposalExpiry, uint8 distributionKind, string tokenImageURI, string bannerImageURI, bool crossChain, bool issueToken) p) returns ((address cycleModule, address registry, address token, address votingPowerStrategy, address distributionManager, address distributionStrategy, address secondaryDistributionStrategy, address votingModule))",
+  // Opt-in config delay overload: same Params plus a delay (seconds) on changing the
+  // instance's voting module / distribution strategies. Only on deployers that
+  // expose supportsConfigDelay() — useDeployerConfigDelaySupport probes for it.
+  "function deploy((address owner, uint256 cycleLength, string tokenName, string tokenSymbol, uint256 maxVotingPoints, bytes32 salt, uint8 registryKind, address[] initialRecipients, uint256 proposalExpiry, uint8 distributionKind, string tokenImageURI, string bannerImageURI, bool crossChain, bool issueToken) p, uint256 configDelay) returns ((address cycleModule, address registry, address token, address votingPowerStrategy, address distributionManager, address distributionStrategy, address secondaryDistributionStrategy, address votingModule))",
   "function familyIdOf(address creator, bytes32 salt, string tokenName, string tokenSymbol, uint256 maxVotingPoints, uint8 registryKind, uint8 distributionKind) pure returns (bytes32)",
   "function votingFamilyIdOf(address creator, bytes32 salt, string tokenName, string tokenSymbol, uint256 maxVotingPoints, uint8 distributionKind, address[] initialRecipients, uint256 proposalExpiry) pure returns (bytes32)",
   "function familyInstances(bytes32 familyId) view returns ((address cycleModule, address registry, address token, address votingPowerStrategy, address distributionManager, address distributionStrategy, address secondaryDistributionStrategy, address votingModule))",
@@ -29,6 +33,10 @@ export const deployerAbi = parseAbi([
   // read REVERTS, which is exactly how useDeployerPoolSupport detects that a
   // 14-field deploy() would revert there and forces issueToken=true.
   "function supportsPoolMode() view returns (bool)",
+  // Capability flag for the deploy(Params, uint256 configDelay) overload. Deployers
+  // that predate the opt-in delay DON'T expose it (the read reverts).
+  "function supportsConfigDelay() view returns (bool)",
+  "error InvalidConfigDelay()",
   "event SystemDeployed(address indexed owner, address indexed deployer, bytes32 indexed salt, (address cycleModule, address registry, address token, address votingPowerStrategy, address distributionManager, address distributionStrategy, address secondaryDistributionStrategy, address votingModule) instance)",
   "event FamilyDeployed(bytes32 indexed familyId, address indexed creator, address indexed owner)",
   "error ZeroOwner()",

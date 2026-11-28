@@ -299,6 +299,13 @@ export interface PendingFamilyParams {
    * config, not the id derivation.
    */
   issueToken?: boolean;
+  /**
+   * Opt-in delay (seconds) on changing each sibling's voting module /
+   * distribution strategies. Optional: records saved before the option existed
+   * deployed with none, so readers treat a missing value as 0. Not part of the
+   * familyId — the shared config sends the same delay to every chain.
+   */
+  configDelaySeconds?: number;
 }
 
 /**

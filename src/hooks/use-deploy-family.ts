@@ -59,6 +59,8 @@ export interface FamilyDeployConfig {
    * is enforced HERE by sending the same shared config to every chain.
    */
   issueToken: boolean;
+  /** Opt-in delay (seconds) on routing changes; 0 = none. Same on every chain. */
+  configDelaySeconds: number;
   /** ONE duration; each chain's cycleLength derives from its block time. */
   cycleSeconds: number;
   /** Shared salt for the whole run (drives the familyId). */
@@ -112,6 +114,7 @@ function serializeParams(cfg: FamilyDeployConfig): PendingFamilyParams {
     tokenImageURI: cfg.tokenImageURI,
     bannerImageURI: cfg.bannerImageURI,
     issueToken: cfg.issueToken,
+    configDelaySeconds: cfg.configDelaySeconds,
   };
 }
 
@@ -272,34 +275,66 @@ export function useDeployFamily(config: FamilyDeployConfig | null) {
         /* couldn't check — fall through and let the tx be the arbiter */
       }
 
+      // A change delay needs the deploy(Params, uint256) overload, which older
+      // deployers lack. The wizard gates on the primary chain only, so check
+      // THIS chain's deployer and fail the row clearly rather than revert.
+      if (cfg.configDelaySeconds > 0) {
+        const supported = await publicClientFor(chainId)
+          .readContract({
+            address: deployer,
+            abi: deployerAbi,
+            functionName: "supportsConfigDelay",
+          })
+          .catch(() => false);
+        if (!supported) {
+          patchRow(chainId, {
+            state: "failed",
+            error: `${CHAINS[chainId]?.chain.name ?? `Chain ${chainId}`}'s deployer doesn't support a change delay yet. Deploy with "None" or skip this chain.`,
+          });
+          persist();
+          return;
+        }
+      }
+
       try {
         patchRow(chainId, { state: "signing" });
-        const hash = await sendSponsored({
-          chainId,
-          address: deployer,
-          abi: deployerAbi,
-          functionName: "deploy",
-          args: [
-            {
-              owner: cfg.owner,
-              cycleLength: cycleBlocksFor(chainId, cfg.cycleSeconds),
-              tokenName: cfg.tokenName,
-              tokenSymbol: cfg.tokenSymbol,
-              maxVotingPoints: cfg.maxVotingPoints,
-              salt: cfg.salt,
-              registryKind: cfg.registryKind,
-              initialRecipients: cfg.initialRecipients,
-              proposalExpiry: cfg.proposalExpiry,
-              distributionKind: cfg.distributionKind,
-              tokenImageURI: cfg.tokenImageURI,
-              bannerImageURI: cfg.bannerImageURI,
-              crossChain: true,
-              // Same mode on EVERY chain of the family (not committed into
-              // the familyId — the shared config is the consistency guarantee).
-              issueToken: cfg.issueToken,
-            },
-          ],
-        });
+        const tuple = {
+          owner: cfg.owner,
+          cycleLength: cycleBlocksFor(chainId, cfg.cycleSeconds),
+          tokenName: cfg.tokenName,
+          tokenSymbol: cfg.tokenSymbol,
+          maxVotingPoints: cfg.maxVotingPoints,
+          salt: cfg.salt,
+          registryKind: cfg.registryKind,
+          initialRecipients: cfg.initialRecipients,
+          proposalExpiry: cfg.proposalExpiry,
+          distributionKind: cfg.distributionKind,
+          tokenImageURI: cfg.tokenImageURI,
+          bannerImageURI: cfg.bannerImageURI,
+          crossChain: true,
+          // Same mode on EVERY chain of the family (not committed into
+          // the familyId — the shared config is the consistency guarantee).
+          issueToken: cfg.issueToken,
+        };
+        // Same delay on every chain; 0 uses the classic overload so chains
+        // whose deployer predates the delay option still work.
+        const delay = BigInt(cfg.configDelaySeconds);
+        const hash =
+          delay > 0n
+            ? await sendSponsored({
+                chainId,
+                address: deployer,
+                abi: deployerAbi,
+                functionName: "deploy",
+                args: [tuple, delay],
+              })
+            : await sendSponsored({
+                chainId,
+                address: deployer,
+                abi: deployerAbi,
+                functionName: "deploy",
+                args: [tuple],
+              });
         patchRow(chainId, { state: "confirming", txHash: hash });
         persist();
         // Wait on THIS chain's client — the wallet may have moved on already.

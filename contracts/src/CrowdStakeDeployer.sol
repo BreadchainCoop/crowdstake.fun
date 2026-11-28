@@ -189,6 +189,13 @@ contract CrowdStakeDeployer {
         return true;
     }
 
+    /// @notice Capability probe for the deploy(Params, uint256 configDelay) overload. Deployers
+    ///         that predate the opt-in config delay don't expose this (the call reverts), which is
+    ///         how the deploy wizard decides whether to offer the delay option.
+    function supportsConfigDelay() external pure returns (bool) {
+        return true;
+    }
+
     /// @notice The deterministic identity a deploy(p) with p.crossChain would create/extend.
     /// @dev Creator-scoped (only the same wallet can extend its family), protocol-tagged, and
     ///      config-committing: a different name/symbol/maxPoints/registryKind/distributionKind
