@@ -37,6 +37,10 @@ interface ICycleModule {
     /// @return The cycle length in blocks
     function cycleLength() external view returns (uint256);
 
+    /// @notice Gets the block at which the previous cycle started (0 before the first transition)
+    /// @return The start block of the previous cycle
+    function previousCycleStartBlock() external view returns (uint256);
+
     /// @notice Gets the address authorized to call startNewCycle()
     /// @return The distribution manager address
     function distributionManager() external view returns (address);

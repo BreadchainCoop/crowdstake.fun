@@ -11,10 +11,30 @@ import {Ownable} from "@solady/contracts/auth/Ownable.sol";
 /// @author BreadKit
 /// @notice Lossless time-weighted voting power calculation using the breadchain pattern
 /// @dev Walks the token's ERC20Votes checkpoint array to compute the exact
-///      area-under-the-curve of delegated votes over the current cycle, then
-///      divides by the period length to produce a time-weighted average.
-///      The lookback window is derived from the cycle module's cycle length.
-///      Every balance change is accounted for — no sampling or approximation.
+///      area-under-the-curve of delegated votes, then divides by a period length to
+///      produce a time-weighted average. Every balance change is accounted for — no
+///      sampling or approximation.
+///
+///      Voting power is measured over a window that cannot be gamed by moving tokens
+///      during the cycle being voted on:
+///
+///      - Closed-window mode (normal operation, from the second cycle on): the average
+///        balance over the previous cycle, [previousCycleStartBlock, lastCycleStartBlock).
+///        That window has already closed when voting opens, so every voter's power is
+///        fixed for the whole cycle and transfers made during the cycle earn nobody any
+///        power. The sum of power across all addresses is bounded by token supply.
+///        Trade-off: a new depositor gets a vote from the cycle after they deposit.
+///
+///      - Fallback mode (first cycle, or a cycle module that has not recorded a previous
+///        cycle yet, e.g. right after an upgrade): the area over the elapsed part of the
+///        current cycle, divided by the FULL cycle length (or the elapsed blocks if the
+///        cycle has overrun). Holding intervals for the same tokens are disjoint across
+///        addresses, so the sum of power across all addresses is again bounded by supply.
+///        Power grows over the cycle, so voting later (or recasting) records more power.
+///
+///      Earlier versions divided the elapsed-window area by the elapsed blocks only, which
+///      let one balance vote, move to a fresh address, and vote again with near-full
+///      power, repeatedly.
 contract TimeWeightedVotingPower is IVotingPowerStrategy, Ownable {
     // ============ Errors ============
 
@@ -53,18 +73,22 @@ contract TimeWeightedVotingPower is IVotingPowerStrategy, Ownable {
     }
 
     /// @inheritdoc IVotingPowerStrategy
+    /// @dev See the contract-level notes for the closed-window and fallback modes.
     function getCurrentVotingPower(address account) external view override returns (uint256) {
         uint256 cycleStart = cycleModule.lastCycleStartBlock();
+        uint256 prevStart = _previousCycleStart();
 
-        uint256 periodEnd = block.number;
-        uint256 periodStart = cycleStart;
-
-        // If period is empty (we're at cycle start block), return 0
-        if (periodStart >= periodEnd) {
-            return 0;
+        // Closed-window mode: the previous cycle, which ended before this one opened.
+        if (prevStart != 0 && prevStart < cycleStart) {
+            return _calculateArea(account, prevStart, cycleStart) / (cycleStart - prevStart);
         }
 
-        return _calculateTimeWeightedPower(account, periodStart, periodEnd);
+        // Fallback mode: elapsed part of the current cycle, normalised by the full cycle length.
+        if (block.number <= cycleStart) return 0;
+        uint256 elapsed = block.number - cycleStart;
+        uint256 len = cycleModule.cycleLength();
+        uint256 divisor = elapsed > len ? elapsed : len;
+        return _calculateArea(account, cycleStart, block.number) / divisor;
     }
 
     /// @notice Calculate time-weighted voting power for a specific period
@@ -82,16 +106,28 @@ contract TimeWeightedVotingPower is IVotingPowerStrategy, Ownable {
         return _calculateTimeWeightedPower(account, startBlock, endBlock);
     }
 
-    /// @dev Walks the token's checkpoint array in reverse to compute the exact
-    ///      integral of (delegated votes * blocks held) over [start, end), then
-    ///      divides by the period length to produce the time-weighted average.
-    ///      This is the breadchain pattern — every balance change is accounted for.
+    /// @dev Reads the previous cycle's start block, tolerating cycle modules that predate
+    ///      the getter (returns 0, which selects fallback mode).
+    function _previousCycleStart() internal view returns (uint256) {
+        try cycleModule.previousCycleStartBlock() returns (uint256 prev) {
+            return prev;
+        } catch {
+            return 0;
+        }
+    }
+
+    /// @dev Time-weighted average over [start, end): the area divided by the period length.
     function _calculateTimeWeightedPower(address account, uint256 start, uint256 end) internal view returns (uint256) {
+        return _calculateArea(account, start, end) / (end - start);
+    }
+
+    /// @dev Walks the token's checkpoint array in reverse to compute the exact
+    ///      integral of (delegated votes * blocks held) over [start, end).
+    ///      This is the breadchain pattern — every balance change is accounted for.
+    function _calculateArea(address account, uint256 start, uint256 end) internal view returns (uint256 totalArea) {
         uint32 numCkpts = votingToken.numCheckpoints(account);
         if (numCkpts == 0) return 0;
 
-        uint256 periodLength = end - start;
-        uint256 totalArea;
         uint256 upperBound = end;
 
         for (uint32 i = numCkpts; i > 0; i--) {
@@ -112,7 +148,5 @@ contract TimeWeightedVotingPower is IVotingPowerStrategy, Ownable {
             totalArea += value * (upperBound - key);
             upperBound = key;
         }
-
-        return totalArea / periodLength;
     }
 }

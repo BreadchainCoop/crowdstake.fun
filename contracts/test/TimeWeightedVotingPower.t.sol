@@ -12,6 +12,19 @@ import {Nonces} from "@openzeppelin/contracts/utils/Nonces.sol";
 import {CycleModule} from "../src/implementation/CycleModule.sol";
 import {AbstractCycleModule} from "../src/abstract/AbstractCycleModule.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {TokenBasedVotingPower} from "../src/implementation/strategies/TokenBasedVotingPower.sol";
+import {IVotes} from "@openzeppelin/contracts/governance/utils/IVotes.sol";
+
+/// @dev Cycle module from before previousCycleStartBlock existed (no getter).
+contract LegacyCycleModule {
+    uint256 public lastCycleStartBlock;
+    uint256 public cycleLength;
+
+    constructor(uint256 start, uint256 len) {
+        lastCycleStartBlock = start;
+        cycleLength = len;
+    }
+}
 
 /// @dev ERC20Votes token that supports getPastVotes with proper checkpointing
 contract MockVotesToken is ERC20, ERC20Votes, ERC20Permit {
@@ -110,67 +123,74 @@ contract TimeWeightedVotingPowerTest is Test {
     // ============ when balance is constant for full cycle ============
 
     function test_WhenBalanceIsConstantForFullCycle_ItShouldReturnProportionalPower() public {
-        // Mint early in cycle
+        // Fallback mode (first cycle): area over the elapsed blocks / full cycle length
         vm.roll(10);
         token.mint(user1, 100 ether);
 
-        // Advance well into cycle
         vm.roll(500);
 
         uint256 power = strategy.getCurrentVotingPower(user1);
-        // Period is [1, 500) = 499 blocks
-        // Blocks 1-9: 0 (9 blocks), Blocks 10-499: 100 ether (490 blocks)
-        // avg = (490 * 100 ether) / 499
-        uint256 expected = (uint256(490) * 100 ether) / 499;
-        assertEq(power, expected);
+        // Elapsed window [1, 500): 0 for blocks 1-9, 100 ether for blocks 10-499 (490 blocks)
+        // power = (490 * 100 ether) / CYCLE_LENGTH
+        assertEq(power, (uint256(490) * 100 ether) / CYCLE_LENGTH);
+    }
+
+    function test_WhenBalanceIsConstantForFullPreviousCycle_ItShouldReturnFullBalance() public {
+        // Closed-window mode: held for the whole previous cycle -> full balance
+        token.mint(user1, 100 ether); // block 1 == cycle 1 start
+        _startNewCycle(1 + CYCLE_LENGTH);
+
+        vm.roll(1 + CYCLE_LENGTH + 1);
+        assertEq(strategy.getCurrentVotingPower(user1), 100 ether);
     }
 
     // ============ when a flash loan occurs ============
 
     function test_WhenFlashLoanOccurs_ItShouldDiluteFlashLoanPower() public {
-        // User has held 1 ether for a long time
+        // Fallback mode: a one-block spike is divided by the full cycle length
         vm.roll(10);
         token.mint(user1, 1 ether);
 
-        // Advance many blocks
         vm.roll(500);
-
-        // "Flash loan" - user acquires 1000 ether right before checking
         token.mint(user1, 1000 ether);
 
-        // Move 1 block so getPastVotes can see the mint
         vm.roll(501);
 
         uint256 power = strategy.getCurrentVotingPower(user1);
 
-        // Period is [1, 501) = 500 blocks (full cycle from start)
-        // Blocks 1-9: 0 (9 blocks)
-        // Blocks 10-499: 1 ether (490 blocks) = 490 ether
-        // Block 500:     1001 ether (1 block) = 1001 ether
-        // Total area = 1491 ether, avg = 1491/500
-        uint256 expected = (490 * 1 ether + 1 * 1001 ether) / 500;
+        // Blocks 10-499: 1 ether (490 blocks), block 500: 1001 ether (1 block)
+        // power = (490 + 1001) ether / CYCLE_LENGTH
+        uint256 expected = (490 * 1 ether + 1 * 1001 ether) / CYCLE_LENGTH;
         assertEq(power, expected);
         assertLt(power, 10 ether, "Flash loan should not give significant power");
     }
 
     function test_WhenFlashLoanOccurs_ItShouldComputeExactAreaUnderCurve() public {
-        // Verify the exact area-under-curve for a flash loan scenario
         vm.roll(10);
         token.mint(user1, 10 ether);
 
         vm.roll(100);
-        // Flash: acquire 990 ether (total 1000)
         token.mint(user1, 990 ether);
 
         vm.roll(101);
 
-        // Period [1, 101) = 100 blocks (cycle start to now)
-        // Blocks 1-9: 0 (9 blocks)
-        // Blocks 10-99: 10 ether (90 blocks) = 900 ether
-        // Block 100: 1000 ether (1 block) = 1000 ether
-        // Total area = 1900 ether, avg = 1900/100 = 19 ether
+        // Blocks 10-99: 10 ether (90 blocks) = 900 ether; block 100: 1000 ether = 1000 ether
+        // Total area = 1900 ether, divided by the full cycle length (1000) = 1.9 ether
         uint256 power = strategy.getCurrentVotingPower(user1);
-        assertEq(power, 19 ether);
+        assertEq(power, 1.9 ether);
+    }
+
+    function test_WhenFlashLoanOccursInClosedWindowMode_ItShouldGiveNoPower() public {
+        vm.roll(10);
+        token.mint(user1, 10 ether);
+        _startNewCycle(1 + CYCLE_LENGTH);
+
+        uint256 before = strategy.getCurrentVotingPower(user1);
+        vm.roll(1500);
+        token.mint(user1, 1_000_000 ether);
+        vm.roll(1501);
+
+        assertEq(strategy.getCurrentVotingPower(user1), before, "current-cycle balance changes are ignored");
     }
 
     // ============ when balance is zero ============
@@ -305,47 +325,45 @@ contract TimeWeightedVotingPowerTest is Test {
 
     // ============ when crossing cycle boundaries ============
 
-    function test_WhenCrossingCycleBoundaries_ItShouldUseNewCycleStartAsPeriodStart() public {
+    function test_WhenCrossingCycleBoundaries_ItShouldUsePreviousCycleAsClosedWindow() public {
         vm.roll(10);
         token.mint(user1, 100 ether);
 
         // Complete cycle 1 and start cycle 2
-        vm.roll(1001);
-        vm.prank(distManager);
-        cycleModule.startNewCycle();
+        _startNewCycle(1001);
 
-        // 9 blocks into cycle 2
         vm.roll(1010);
 
+        // Window is the previous cycle [1, 1001): 0 for blocks 1-9, 100 ether for 991 blocks
         uint256 power = strategy.getCurrentVotingPower(user1);
-        // Period is [1001, 1010) = 9 blocks
-        // User had 100 ether the entire period
-        assertEq(power, 100 ether);
+        assertEq(power, (uint256(991) * 100 ether) / 1000);
+
+        // The value is fixed for the whole cycle
+        vm.roll(1900);
+        assertEq(strategy.getCurrentVotingPower(user1), power);
     }
 
-    function test_WhenCrossingCycleBoundaries_ItShouldReflectLookbackFromCycleLength() public {
-        // getCurrentVotingPower uses cycle start, not a separate lookback
-        // So the effective lookback is always from cycle start to now
+    function test_WhenCrossingCycleBoundaries_ItShouldGrowOverTheFirstCycle() public {
+        // Fallback mode: power accrues over the cycle as blocks pass
         vm.roll(10);
         token.mint(user1, 100 ether);
 
-        // At block 500, period is [1, 500) = 499 blocks
         vm.roll(500);
         uint256 power1 = strategy.getCurrentVotingPower(user1);
 
-        // At block 900, period is [1, 900) = 899 blocks
         vm.roll(900);
         uint256 power2 = strategy.getCurrentVotingPower(user1);
 
-        // Both should reflect the full cycle window. user1 had 0 for blocks 1-9
-        // and 100 ether from block 10 onward.
-        // power1: (490 * 100 ether) / 499
-        // power2: (890 * 100 ether) / 899
-        // power2 should be slightly higher since 0-balance blocks are a smaller fraction
-        assertGt(power2, power1);
-        // Both should be close to 100 ether
-        assertGt(power1, 95 ether);
-        assertGt(power2, 98 ether);
+        assertEq(power1, 49 ether); // 490 blocks * 100 ether / 1000
+        assertEq(power2, 89 ether); // 890 blocks * 100 ether / 1000
+    }
+
+    function test_WhenCycleOverruns_ItShouldDivideByElapsedBlocks() public {
+        token.mint(user1, 100 ether); // block 1, held throughout
+
+        // Distribution is late: the first cycle runs to twice its length
+        vm.roll(1 + 2 * CYCLE_LENGTH);
+        assertEq(strategy.getCurrentVotingPower(user1), 100 ether, "never exceeds the balance");
     }
 
     // ============ when multiple users hold tokens ============
@@ -362,13 +380,134 @@ contract TimeWeightedVotingPowerTest is Test {
         uint256 power1 = strategy.getCurrentVotingPower(user1);
         uint256 power2 = strategy.getCurrentVotingPower(user2);
 
-        // Period is [1, 200) = 199 blocks
-        // user1: 0 for 9 blocks, 100 ether for 190 blocks. avg = 19000/199
-        // user2: 0 for 49 blocks, 200 ether for 150 blocks. avg = 30000/199
-        uint256 expected1 = (uint256(190) * 100 ether) / 199;
-        uint256 expected2 = (uint256(150) * 200 ether) / 199;
-        assertEq(power1, expected1);
-        assertEq(power2, expected2);
+        // Fallback mode, divided by the full cycle length (1000)
+        // user1: 100 ether for 190 blocks; user2: 200 ether for 150 blocks
+        assertEq(power1, (uint256(190) * 100 ether) / CYCLE_LENGTH);
+        assertEq(power2, (uint256(150) * 200 ether) / CYCLE_LENGTH);
+    }
+
+    // ============ regression: transfer-and-revote amplification ============
+
+    /// @dev One balance votes, moves to a fresh address, which votes, and so on. Summed
+    ///      recorded power must never exceed the balance.
+    function test_WhenTokensHopBetweenVotersInClosedWindowMode_ItShouldNotAmplifyPower() public {
+        address[] memory voters = _voters(50);
+        token.mint(voters[0], 100 ether); // held since cycle 1 start
+        _startNewCycle(1 + CYCLE_LENGTH);
+
+        uint256 sum;
+        uint256 blk = 1 + CYCLE_LENGTH;
+        for (uint256 i = 0; i < voters.length; i++) {
+            vm.roll(++blk);
+            sum += strategy.getCurrentVotingPower(voters[i]);
+            if (i + 1 < voters.length) {
+                vm.prank(voters[i]);
+                token.transfer(voters[i + 1], 100 ether);
+            }
+        }
+        // The last holder waits until the end of the cycle and votes again
+        vm.roll(1 + 2 * CYCLE_LENGTH);
+        sum += strategy.getCurrentVotingPower(voters[voters.length - 1]);
+
+        assertLe(sum, 100 ether, "summed power bounded by balance");
+        assertEq(sum, 100 ether, "only the previous-cycle holder has power");
+    }
+
+    function test_WhenTokensHopBetweenVotersInFallbackMode_ItShouldNotAmplifyPower() public {
+        address[] memory voters = _voters(50);
+        token.mint(voters[0], 100 ether); // block 1 == cycle 1 start
+
+        uint256 sum;
+        uint256 blk = 1;
+        for (uint256 i = 0; i < voters.length; i++) {
+            vm.roll(++blk);
+            sum += strategy.getCurrentVotingPower(voters[i]);
+            if (i + 1 < voters.length) {
+                vm.prank(voters[i]);
+                token.transfer(voters[i + 1], 100 ether);
+            }
+        }
+        vm.roll(1 + CYCLE_LENGTH);
+        sum += strategy.getCurrentVotingPower(voters[voters.length - 1]);
+
+        assertLe(sum, 100 ether, "summed power bounded by balance");
+    }
+
+    function test_WhenDepositingAtOrAfterCycleStart_ItShouldGiveZeroPowerThisCycle() public {
+        token.mint(user1, 100 ether); // keeps the window non-trivial
+        _startNewCycle(1 + CYCLE_LENGTH);
+
+        token.mint(user2, 500 ether); // in the cycle-start block
+        vm.roll(1500);
+        token.mint(user2, 500 ether); // mid-cycle
+        vm.roll(1600);
+
+        assertEq(strategy.getCurrentVotingPower(user2), 0);
+    }
+
+    function test_WhenPreviousCycleHolderTransfersMidCycle_ItShouldKeepFullPower() public {
+        token.mint(user1, 100 ether);
+        _startNewCycle(1 + CYCLE_LENGTH);
+
+        vm.roll(1 + CYCLE_LENGTH + 1);
+        assertEq(strategy.getCurrentVotingPower(user1), 100 ether, "early in the cycle");
+
+        vm.roll(1100);
+        vm.prank(user1);
+        token.transfer(user2, 100 ether);
+
+        vm.roll(1900);
+        assertEq(strategy.getCurrentVotingPower(user1), 100 ether, "after transferring away");
+        assertEq(strategy.getCurrentVotingPower(user2), 0, "recipient gets nothing this cycle");
+    }
+
+    function test_WhenCycleModuleLacksPreviousCycleGetter_ItShouldUseFallbackMode() public {
+        LegacyCycleModule legacy = new LegacyCycleModule(1, CYCLE_LENGTH);
+        TimeWeightedVotingPower s =
+            new TimeWeightedVotingPower(IVotesCheckpoints(address(token)), ICycleModule(address(legacy)));
+
+        token.mint(user1, 100 ether); // block 1
+        vm.roll(501);
+        assertEq(s.getCurrentVotingPower(user1), 50 ether); // 500 blocks * 100 / 1000
+    }
+
+    // ============ TokenBasedVotingPower snapshot ============
+
+    function test_WhenUsingTokenBasedPower_ItShouldIgnoreSameCycleBalanceChanges() public {
+        TokenBasedVotingPower tb = new TokenBasedVotingPower(IVotes(address(token)), ICycleModule(address(cycleModule)));
+
+        vm.roll(10);
+        token.mint(user1, 10 ether);
+        _startNewCycle(1 + CYCLE_LENGTH);
+
+        assertEq(tb.getCurrentVotingPower(user1), 10 ether, "snapshot before cycle start");
+
+        // Flash-sized balance during the cycle changes nothing
+        vm.roll(1500);
+        token.mint(user1, 1_000_000 ether);
+        vm.roll(1501);
+        assertEq(tb.getCurrentVotingPower(user1), 10 ether, "flash balance ignored");
+
+        // Moving the snapshotted balance to another address gives it no power this cycle
+        vm.prank(user1);
+        token.transfer(user2, 10 ether);
+        vm.roll(1502);
+        assertEq(tb.getCurrentVotingPower(user2), 0, "recipient has no snapshot power");
+    }
+
+    // ============ helpers ============
+
+    function _startNewCycle(uint256 atBlock) internal {
+        vm.roll(atBlock);
+        vm.prank(distManager);
+        cycleModule.startNewCycle();
+    }
+
+    function _voters(uint256 n) internal pure returns (address[] memory voters) {
+        voters = new address[](n);
+        for (uint256 i = 0; i < n; i++) {
+            voters[i] = address(uint160(0x10000 + i));
+        }
     }
 
     // ============ when measuring gas ============

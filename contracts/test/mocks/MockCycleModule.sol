@@ -37,6 +37,10 @@ contract MockCycleModule is ICycleModule {
         return block.number;
     }
 
+    function previousCycleStartBlock() external pure override returns (uint256) {
+        return 0;
+    }
+
     function cycleLength() external view override returns (uint256) {
         return 1;
     }

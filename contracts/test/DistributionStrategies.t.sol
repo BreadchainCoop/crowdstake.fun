@@ -137,6 +137,10 @@ contract MockCycleModule is ICycleModule {
         return 0;
     }
 
+    function previousCycleStartBlock() external pure override returns (uint256) {
+        return 0;
+    }
+
     function cycleLength() external pure override returns (uint256) {
         return 200;
     }

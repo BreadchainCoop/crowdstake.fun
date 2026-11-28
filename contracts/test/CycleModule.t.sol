@@ -107,6 +107,21 @@ contract CycleModuleTest is Test {
         assertFalse(cycleModule.isCycleComplete());
     }
 
+    function test_WhenStartingNewCycle_ItShouldRecordPreviousCycleStart() public {
+        assertEq(cycleModule.previousCycleStartBlock(), 0, "no previous cycle yet");
+
+        vm.roll(START_BLOCK + CYCLE_LENGTH);
+        vm.prank(distManager);
+        cycleModule.startNewCycle();
+        assertEq(cycleModule.previousCycleStartBlock(), START_BLOCK);
+
+        vm.roll(START_BLOCK + 3 * CYCLE_LENGTH); // second cycle overran
+        vm.prank(distManager);
+        cycleModule.startNewCycle();
+        assertEq(cycleModule.previousCycleStartBlock(), START_BLOCK + CYCLE_LENGTH);
+        assertEq(cycleModule.lastCycleStartBlock(), START_BLOCK + 3 * CYCLE_LENGTH);
+    }
+
     // ============ when starting a new cycle before completion ============
 
     function test_RevertWhen_StartingNewCycleBeforeCompletion_InvalidCycleTransition() public {

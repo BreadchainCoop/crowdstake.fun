@@ -22,6 +22,9 @@ abstract contract AbstractCycleModule is ICycleModule, OwnableUpgradeable {
         uint256 lastCycleStartBlock;
         /// @notice The address authorized to call startNewCycle()
         address distributionManager;
+        /// @notice Block at which the previous cycle started (0 until the first cycle transition).
+        /// @dev Appended for the closed-window voting power fix; must stay the last field.
+        uint256 previousCycleStartBlock;
     }
 
     // keccak256(abi.encode(uint256(keccak256("crowdstake.storage.AbstractCycleModule")) - 1)) & ~bytes32(uint256(0xff))
@@ -54,6 +57,14 @@ abstract contract AbstractCycleModule is ICycleModule, OwnableUpgradeable {
     /// @notice The address authorized to call startNewCycle()
     function distributionManager() public view returns (address) {
         return _getAbstractCycleModuleStorage().distributionManager;
+    }
+
+    /// @notice Block at which the previous cycle started
+    /// @dev 0 until the first cycle transition (and on instances upgraded mid-cycle until
+    ///      their next transition). Voting power strategies use [previousCycleStartBlock,
+    ///      lastCycleStartBlock) as a closed measurement window.
+    function previousCycleStartBlock() public view returns (uint256) {
+        return _getAbstractCycleModuleStorage().previousCycleStartBlock;
     }
 
     // ============ Errors ============
@@ -160,6 +171,7 @@ abstract contract AbstractCycleModule is ICycleModule, OwnableUpgradeable {
 
         AbstractCycleModuleStorage storage $ = _getAbstractCycleModuleStorage();
         $.currentCycle++;
+        $.previousCycleStartBlock = $.lastCycleStartBlock;
         $.lastCycleStartBlock = block.number;
 
         uint256 endBlock = $.lastCycleStartBlock + $.cycleLength;
