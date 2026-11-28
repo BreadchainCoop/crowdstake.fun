@@ -225,32 +225,6 @@ contract BasisPointsVotingModule is AbstractVotingModule {
         emit VoteWithData(msg.sender, points, data);
     }
 
-    /// @notice Casts multiple direct votes with additional data in a single transaction
-    /// @dev Processes each (voter, points, data) tuple atomically. If any entry fails, the
-    ///      entire batch reverts. Limited to MAX_BATCH_SIZE entries. Does NOT require
-    ///      EIP-712 signatures — suitable for keeper / relayer flows where voting power is
-    ///      determined by on-chain token holdings. See Issue #62.
-    /// @param voters Array of voter addresses
-    /// @param points Array of point allocations per voter
-    /// @param data Array of arbitrary bytes data per voter
-    function voteWithDataBatch(address[] calldata voters, uint256[][] calldata points, bytes[] calldata data)
-        external
-        onlyOwner
-        onlyClassic
-    {
-        if (voters.length != points.length) revert ArrayLengthMismatch();
-        if (voters.length != data.length) revert ArrayLengthMismatch();
-        if (voters.length > MAX_BATCH_SIZE) revert BatchTooLarge();
-
-        for (uint256 i = 0; i < voters.length; i++) {
-            if (hasVotedInCurrentCycle(voters[i])) revert AlreadyVotedInCurrentCycle();
-            if (!_validateVotePoints(points[i])) revert InvalidPointsDistribution();
-            uint256 votingPower = _calculateTotalVotingPower(voters[i]);
-            _processVoteWithParams(voters[i], points[i], votingPower, data[i]);
-            emit VoteWithData(voters[i], points[i], data[i]);
-        }
-    }
-
     /// @notice Casts multiple votes in a single transaction for gas efficiency
     /// @dev Processes multiple votes atomically. If any vote fails, the entire batch reverts.
     ///      Limited to MAX_BATCH_SIZE votes per transaction to prevent gas limit issues.

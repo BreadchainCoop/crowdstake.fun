@@ -213,6 +213,9 @@ contract DeployGnosis is Script {
         require(AbstractCycleModule(cycleModule).distributionManager() == distributionManager, "distManager not wired");
         require(AbstractToken(token).yieldClaimer() == distributionManager, "yieldClaimer not set");
 
+        // Close the immediate-wiring window; later changes go through the DM timelock.
+        AbstractDistributionManager(distributionManager).finalizeWiring();
+
         // Hand temporary-owned modules to the intended owner.
         if (p.owner != p.deployer) {
             AbstractDistributionManager(distributionManager).transferOwnership(p.owner);

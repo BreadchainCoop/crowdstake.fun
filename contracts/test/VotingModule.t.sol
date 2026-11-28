@@ -21,7 +21,7 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 // ============ Mock helper for testing _handleAdditionalVoteData hook ============
 
 /// @dev Subclass that records whether _handleAdditionalVoteData was invoked
-///      so tests can assert the hook is actually called by voteWithData / voteWithDataBatch.
+///      so tests can assert the hook is actually called by voteWithData.
 contract MockBasisPointsVotingModule is BasisPointsVotingModule {
     bool public handleAdditionalDataCalled;
     address public lastHandledVoter;
@@ -548,7 +548,7 @@ contract VotingModuleTest is Test {
         assertFalse(votingModule.isNonceUsed(voter1, 4));
     }
 
-    // ============ voteWithData / voteWithDataBatch tests (#62) ============
+    // ============ voteWithData tests (#62) ============
 
     function test_WhenVotingWithData_ItShouldEmitEvent() public {
         uint256[] memory points = new uint256[](3);
@@ -614,40 +614,6 @@ contract VotingModuleTest is Test {
         assertEq(mockModule.lastHandledData(), data, "hook received wrong data bytes");
     }
 
-    function test_WhenVotingWithDataBatch_ItShouldProcessMultipleVoters() public {
-        address[] memory voters = new address[](2);
-        voters[0] = voter1;
-        voters[1] = voter2;
-
-        uint256[][] memory pointsArray = new uint256[][](2);
-        pointsArray[0] = new uint256[](3);
-        pointsArray[0][0] = 50;
-        pointsArray[0][1] = 30;
-        pointsArray[0][2] = 20;
-
-        pointsArray[1] = new uint256[](3);
-        pointsArray[1][0] = 60;
-        pointsArray[1][1] = 25;
-        pointsArray[1][2] = 15;
-
-        bytes[] memory data = new bytes[](2);
-        data[0] = hex"1234";
-        data[1] = hex"5678";
-
-        vm.expectEmit(true, false, false, true);
-        emit VoteWithData(voter1, pointsArray[0], data[0]);
-        vm.expectEmit(true, false, false, true);
-        emit VoteWithData(voter2, pointsArray[1], data[1]);
-
-        votingModule.voteWithDataBatch(voters, pointsArray, data);
-
-        assertTrue(votingModule.hasVotedInCurrentCycle(voter1), "voter1 should have voted in current cycle");
-        assertTrue(votingModule.hasVotedInCurrentCycle(voter2), "voter2 should have voted in current cycle");
-
-        uint256[] memory dist = votingModule.getCurrentVotingDistribution();
-        assertEq(dist.length, 3, "distribution should have 3 entries");
-    }
-
     function test_WhenVotingWithEmptyData_ItShouldSucceed() public {
         uint256[] memory points = new uint256[](3);
         points[0] = 50;
@@ -684,73 +650,18 @@ contract VotingModuleTest is Test {
         votingModule.voteWithData(points, "");
     }
 
-    function test_RevertWhen_VotingWithDataBatchAsNonOwner() public {
+    /// Owner must not be able to cast votes for other holders without their signature.
+    function test_OwnerBatchVotingWithoutSignaturesIsRemoved() public {
         address[] memory voters = new address[](1);
         voters[0] = voter1;
-
         uint256[][] memory pointsArray = new uint256[][](1);
         pointsArray[0] = new uint256[](3);
-        pointsArray[0][0] = 50;
-        pointsArray[0][1] = 30;
-        pointsArray[0][2] = 20;
-
         bytes[] memory data = new bytes[](1);
-        data[0] = hex"1234";
-
-        // Non-owner should not be able to batch-vote on behalf of others
-        vm.prank(voter1);
-        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, voter1));
-        votingModule.voteWithDataBatch(voters, pointsArray, data);
-    }
-
-    function test_RevertWhen_VotingWithDataBatchAlreadyVoted() public {
-        // voter1 votes first via voteWithData
-        uint256[] memory points = new uint256[](3);
-        points[0] = 50;
-        points[1] = 30;
-        points[2] = 20;
-
-        vm.prank(voter1);
-        votingModule.voteWithData(points, "");
-
-        // Now try to include voter1 in a batch — should revert
-        address[] memory voters = new address[](1);
-        voters[0] = voter1;
-
-        uint256[][] memory pointsArray = new uint256[][](1);
-        pointsArray[0] = new uint256[](3);
-        pointsArray[0][0] = 60;
-        pointsArray[0][1] = 25;
-        pointsArray[0][2] = 15;
-
-        bytes[] memory data = new bytes[](1);
-        data[0] = "";
-
-        vm.expectRevert(IVotingModule.AlreadyVotedInCurrentCycle.selector);
-        votingModule.voteWithDataBatch(voters, pointsArray, data);
-    }
-
-    function test_RevertWhen_VotingWithDataBatchDuplicateVoter() public {
-        address[] memory voters = new address[](2);
-        voters[0] = voter1;
-        voters[1] = voter1; // duplicate
-
-        uint256[][] memory pointsArray = new uint256[][](2);
-        pointsArray[0] = new uint256[](3);
-        pointsArray[0][0] = 50;
-        pointsArray[0][1] = 30;
-        pointsArray[0][2] = 20;
-        pointsArray[1] = new uint256[](3);
-        pointsArray[1][0] = 60;
-        pointsArray[1][1] = 25;
-        pointsArray[1][2] = 15;
-
-        bytes[] memory data = new bytes[](2);
-        data[0] = "";
-        data[1] = "";
-
-        vm.expectRevert(IVotingModule.AlreadyVotedInCurrentCycle.selector);
-        votingModule.voteWithDataBatch(voters, pointsArray, data);
+        (bool ok,) = address(votingModule)
+            .call(
+                abi.encodeWithSignature("voteWithDataBatch(address[],uint256[][],bytes[])", voters, pointsArray, data)
+            );
+        assertFalse(ok, "voteWithDataBatch must not exist");
     }
 
     function test_WhenCastingVoteWithSignatureAndParams_ItShouldEmitAndRecord() public {

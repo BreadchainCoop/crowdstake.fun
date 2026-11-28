@@ -24,6 +24,10 @@ contract MultiStrategyDistributionManager is AbstractDistributionManager, Reentr
     struct MultiStrategyDistributionManagerStorage {
         /// @notice Ordered list of strategies that receive yield
         IDistributionStrategy[] strategies;
+        /// @notice Strategy set scheduled to replace the current one
+        IDistributionStrategy[] pendingStrategies;
+        /// @notice Timestamp after which the pending set can be applied (0 = none)
+        uint256 pendingStrategiesEta;
     }
 
     // keccak256(abi.encode(uint256(keccak256("crowdstake.storage.MultiStrategyDistributionManager")) - 1)) & ~bytes32(uint256(0xff))
@@ -54,6 +58,12 @@ contract MultiStrategyDistributionManager is AbstractDistributionManager, Reentr
 
     /// @notice Emitted when the strategy set is (re)configured via setStrategies
     event StrategiesSet(IDistributionStrategy[] strategies);
+
+    /// @notice Emitted when a strategy set change is scheduled
+    event StrategiesScheduled(IDistributionStrategy[] strategies, uint256 eta);
+
+    /// @notice Emitted when a scheduled strategy set change is cancelled
+    event StrategiesCancelled();
 
     /// @notice Thrown when configuring an empty strategy set via setStrategies
     error NoStrategies();
@@ -125,20 +135,77 @@ contract MultiStrategyDistributionManager is AbstractDistributionManager, Reentr
         emit StrategiesInitialized(_strategies);
     }
 
-    /// @notice Replaces the configured strategy set. Owner-only.
+    /// @notice Replaces the configured strategy set immediately (initial wiring only).
     /// @dev Mirrors {BaseDistributionManager-setDistributionStrategy}: lets a deployer wire
     ///      strategies after both this manager and its strategies exist (the strategies
     ///      reference this manager at their own init, so they must be deployed afterwards).
+    ///      After {finalizeWiring}, use {scheduleStrategies} / {executeStrategies}.
     /// @param _strategies The new, non-empty strategy set (no zero addresses).
-    function setStrategies(IDistributionStrategy[] calldata _strategies) external onlyOwner {
-        if (_strategies.length == 0) revert NoStrategies();
+    function setStrategies(IDistributionStrategy[] calldata _strategies) external onlyOwner onlyDuringWiring {
+        _validateStrategies(_strategies);
         MultiStrategyDistributionManagerStorage storage $ = _getMultiStrategyDistributionManagerStorage();
         delete $.strategies;
         for (uint256 i = 0; i < _strategies.length; i++) {
-            if (address(_strategies[i]) == address(0)) revert ZeroAddress();
             $.strategies.push(_strategies[i]);
         }
         emit StrategiesSet(_strategies);
+    }
+
+    /// @notice Schedules a strategy set change, applicable after CONFIG_DELAY
+    /// @dev Replaces any change already scheduled (restarting the delay)
+    /// @param _strategies The new, non-empty strategy set (no zero addresses).
+    function scheduleStrategies(IDistributionStrategy[] calldata _strategies) external onlyOwner {
+        _validateStrategies(_strategies);
+        MultiStrategyDistributionManagerStorage storage $ = _getMultiStrategyDistributionManagerStorage();
+        delete $.pendingStrategies;
+        for (uint256 i = 0; i < _strategies.length; i++) {
+            $.pendingStrategies.push(_strategies[i]);
+        }
+        uint256 eta = block.timestamp + CONFIG_DELAY;
+        $.pendingStrategiesEta = eta;
+        emit StrategiesScheduled(_strategies, eta);
+    }
+
+    /// @notice Applies the scheduled strategy set once its delay has elapsed (callable by anyone)
+    function executeStrategies() external {
+        MultiStrategyDistributionManagerStorage storage $ = _getMultiStrategyDistributionManagerStorage();
+        uint256 eta = $.pendingStrategiesEta;
+        if (eta == 0) revert NothingScheduled();
+        if (block.timestamp < eta) revert TimelockNotElapsed();
+        IDistributionStrategy[] memory next = $.pendingStrategies;
+        delete $.pendingStrategies;
+        $.pendingStrategiesEta = 0;
+        delete $.strategies;
+        for (uint256 i = 0; i < next.length; i++) {
+            $.strategies.push(next[i]);
+        }
+        emit StrategiesSet(next);
+    }
+
+    /// @notice Cancels the scheduled strategy set change
+    function cancelStrategies() external onlyOwner {
+        MultiStrategyDistributionManagerStorage storage $ = _getMultiStrategyDistributionManagerStorage();
+        if ($.pendingStrategiesEta == 0) revert NothingScheduled();
+        delete $.pendingStrategies;
+        $.pendingStrategiesEta = 0;
+        emit StrategiesCancelled();
+    }
+
+    /// @notice Strategy set scheduled to replace the current one (empty if none)
+    function getPendingStrategies() external view returns (IDistributionStrategy[] memory) {
+        return _getMultiStrategyDistributionManagerStorage().pendingStrategies;
+    }
+
+    /// @notice Timestamp after which the pending set can be applied (0 if none)
+    function pendingStrategiesEta() external view returns (uint256) {
+        return _getMultiStrategyDistributionManagerStorage().pendingStrategiesEta;
+    }
+
+    function _validateStrategies(IDistributionStrategy[] calldata _strategies) private pure {
+        if (_strategies.length == 0) revert NoStrategies();
+        for (uint256 i = 0; i < _strategies.length; i++) {
+            if (address(_strategies[i]) == address(0)) revert ZeroAddress();
+        }
     }
 
     /// @notice Checks if conditions are met for distribution (cycle complete, recipients configured, sufficient yield)

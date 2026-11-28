@@ -409,6 +409,10 @@ contract CrowdStakeDeployer {
             AbstractDistributionManager(inst.distributionManager).setInstanceMetadata(p.tokenImageURI, p.bannerImageURI);
         }
 
+        // Close the immediate-wiring window: from here on, changing where yield is routed
+        // (voting module, strategies) goes through the distribution manager's timelock.
+        AbstractDistributionManager(inst.distributionManager).finalizeWiring();
+
         // Hand the temporarily-owned contracts to the final owner.
         // transferOwnership(address) has the same signature on the token and the pool.
         IYieldSurface(inst.token).transferOwnership(p.owner);
