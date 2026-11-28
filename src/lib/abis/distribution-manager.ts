@@ -1,4 +1,87 @@
 export const distributionManagerAbi = [
+  // ---- Opt-in config delay on routing changes (voting module / strategies) ----
+  {
+    type: "function",
+    name: "configDelay",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256", internalType: "uint256" }],
+    stateMutability: "view",
+  },
+  {
+    type: "function",
+    name: "MAX_CONFIG_DELAY",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256", internalType: "uint256" }],
+    stateMutability: "view",
+  },
+  {
+    type: "function",
+    name: "increaseConfigDelay",
+    inputs: [{ name: "newDelay", type: "uint256", internalType: "uint256" }],
+    outputs: [],
+    stateMutability: "nonpayable",
+  },
+  {
+    type: "function",
+    name: "pendingVotingModule",
+    inputs: [],
+    outputs: [{ name: "", type: "address", internalType: "address" }],
+    stateMutability: "view",
+  },
+  {
+    type: "function",
+    name: "pendingVotingModuleEta",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256", internalType: "uint256" }],
+    stateMutability: "view",
+  },
+  {
+    type: "function",
+    name: "scheduleVotingModule",
+    inputs: [
+      { name: "_votingModule", type: "address", internalType: "address" },
+    ],
+    outputs: [],
+    stateMutability: "nonpayable",
+  },
+  {
+    type: "function",
+    name: "executeVotingModule",
+    inputs: [],
+    outputs: [],
+    stateMutability: "nonpayable",
+  },
+  {
+    type: "function",
+    name: "cancelVotingModule",
+    inputs: [],
+    outputs: [],
+    stateMutability: "nonpayable",
+  },
+  {
+    type: "event",
+    name: "ConfigDelaySet",
+    inputs: [
+      {
+        name: "oldDelay",
+        type: "uint256",
+        indexed: false,
+        internalType: "uint256",
+      },
+      {
+        name: "newDelay",
+        type: "uint256",
+        indexed: false,
+        internalType: "uint256",
+      },
+    ],
+    anonymous: false,
+  },
+  { type: "error", name: "TimelockRequired", inputs: [] },
+  { type: "error", name: "NoTimelock", inputs: [] },
+  { type: "error", name: "InvalidConfigDelay", inputs: [] },
+  { type: "error", name: "NothingScheduled", inputs: [] },
+  { type: "error", name: "TimelockNotElapsed", inputs: [] },
   { type: "constructor", inputs: [], stateMutability: "nonpayable" },
   {
     type: "function",

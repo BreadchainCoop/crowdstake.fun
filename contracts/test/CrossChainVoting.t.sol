@@ -440,20 +440,16 @@ contract CrossChainVotingTest is Test {
         vm.expectRevert(IVotingModule.CrossChainOnly.selector);
         moduleA.voteWithData(points, "");
 
-        address[] memory voters = new address[](1);
-        voters[0] = voter;
-        uint256[][] memory batchPoints = new uint256[][](1);
-        batchPoints[0] = points;
-        bytes[] memory batchData = new bytes[](1);
-        vm.expectRevert(IVotingModule.CrossChainOnly.selector);
-        moduleA.voteWithDataBatch(voters, batchPoints, batchData);
-
         vm.expectRevert(IVotingModule.CrossChainOnly.selector);
         moduleA.castVoteWithSignature(voter, points, NONCE, "");
 
         vm.expectRevert(IVotingModule.CrossChainOnly.selector);
         moduleA.castVoteWithSignatureAndParams(voter, points, NONCE, "", "");
 
+        address[] memory voters = new address[](1);
+        voters[0] = voter;
+        uint256[][] memory batchPoints = new uint256[][](1);
+        batchPoints[0] = points;
         uint256[] memory nonces = new uint256[](1);
         nonces[0] = NONCE;
         bytes[] memory signatures = new bytes[](1);

@@ -36,6 +36,14 @@ abstract contract AbstractDistributionManager is Initializable, OwnableUpgradeab
         string tokenImageURI;
         /// @notice Off-chain URI (ipfs/https/data) for this instance's header/banner image
         string bannerImageURI;
+        /// @notice Opt-in delay (seconds) on changing where yield is routed (voting module,
+        ///         distribution strategies). 0 = no timelock: the owner's setters apply
+        ///         immediately. Once set, it can only be raised (see {increaseConfigDelay}).
+        uint256 configDelay;
+        /// @notice Voting module scheduled to replace the current one
+        address pendingVotingModule;
+        /// @notice Timestamp after which the pending voting module can be applied (0 = none)
+        uint256 pendingVotingModuleEta;
     }
 
     // keccak256(abi.encode(uint256(keccak256("crowdstake.storage.AbstractDistributionManager")) - 1)) & ~bytes32(uint256(0xff))
@@ -101,7 +109,48 @@ abstract contract AbstractDistributionManager is Initializable, OwnableUpgradeab
         return string(abi.encodePacked("data:application/json;base64,", Base64.encode(bytes(json))));
     }
 
+    /// @notice Upper bound on {configDelay}, so an owner cannot lock themselves out of
+    ///         configuration changes by mistake.
+    uint256 public constant MAX_CONFIG_DELAY = 90 days;
+
+    /// @notice Opt-in delay on routing changes (0 = immediate setters, no timelock)
+    function configDelay() public view returns (uint256) {
+        return _getAbstractDistributionManagerStorage().configDelay;
+    }
+
+    /// @notice Voting module scheduled to replace the current one (address(0) if none)
+    function pendingVotingModule() public view returns (address) {
+        return _getAbstractDistributionManagerStorage().pendingVotingModule;
+    }
+
+    /// @notice Timestamp after which the pending voting module can be applied (0 if none)
+    function pendingVotingModuleEta() public view returns (uint256) {
+        return _getAbstractDistributionManagerStorage().pendingVotingModuleEta;
+    }
+
+    // ============ Errors ============
+
+    /// @notice Thrown when an immediate setter is used while a config delay is enabled
+    error TimelockRequired();
+    /// @notice Thrown when scheduling a change on an instance with no config delay
+    error NoTimelock();
+    /// @notice Thrown when a new config delay is not above the current one or exceeds the max
+    error InvalidConfigDelay();
+    /// @notice Thrown when executing or cancelling with nothing scheduled
+    error NothingScheduled();
+    /// @notice Thrown when executing a scheduled change before its delay has elapsed
+    error TimelockNotElapsed();
+
     // ============ Events ============
+
+    /// @notice Emitted when the config delay is enabled or raised
+    event ConfigDelaySet(uint256 oldDelay, uint256 newDelay);
+
+    /// @notice Emitted when a voting module change is scheduled
+    event VotingModuleScheduled(address indexed votingModule, uint256 eta);
+
+    /// @notice Emitted when a scheduled voting module change is cancelled
+    event VotingModuleCancelled(address indexed votingModule);
 
     /// @notice Emitted when the voting module is set or changed
     event VotingModuleSet(address indexed votingModule);
@@ -114,9 +163,72 @@ abstract contract AbstractDistributionManager is Initializable, OwnableUpgradeab
 
     // ============ Admin ============
 
-    /// @notice Sets the voting module reference
+    /// @dev Immediate setters only work while no config delay is enabled
+    modifier onlyWithoutDelay() {
+        if (_getAbstractDistributionManagerStorage().configDelay != 0) revert TimelockRequired();
+        _;
+    }
+
+    /// @notice Enables or raises the delay on changing where yield is routed. Opt-in: an
+    ///         instance with no delay keeps immediate owner setters. One-way: the delay can
+    ///         never be lowered, so it cannot be switched off right before a change.
+    /// @param newDelay New delay in seconds; must exceed the current one and be <= MAX_CONFIG_DELAY
+    function increaseConfigDelay(uint256 newDelay) external onlyOwner {
+        AbstractDistributionManagerStorage storage $ = _getAbstractDistributionManagerStorage();
+        uint256 old = $.configDelay;
+        if (newDelay <= old || newDelay > MAX_CONFIG_DELAY) revert InvalidConfigDelay();
+        $.configDelay = newDelay;
+        emit ConfigDelaySet(old, newDelay);
+    }
+
+    /// @dev Earliest execution time for a change scheduled now; reverts when no delay is enabled
+    function _scheduleEta() internal view returns (uint256) {
+        uint256 delay = _getAbstractDistributionManagerStorage().configDelay;
+        if (delay == 0) revert NoTimelock();
+        return block.timestamp + delay;
+    }
+
+    /// @notice Sets the voting module immediately (only while no config delay is enabled)
     /// @param _votingModule Address of the voting module
-    function setVotingModule(address _votingModule) external onlyOwner {
+    function setVotingModule(address _votingModule) external onlyOwner onlyWithoutDelay {
+        _setVotingModule(_votingModule);
+    }
+
+    /// @notice Schedules a voting module change, applicable after {configDelay}
+    /// @dev Replaces any change already scheduled (restarting the delay). Requires a delay.
+    /// @param _votingModule Address of the new voting module
+    function scheduleVotingModule(address _votingModule) external onlyOwner {
+        if (_votingModule == address(0)) revert ZeroAddress();
+        AbstractDistributionManagerStorage storage $ = _getAbstractDistributionManagerStorage();
+        uint256 eta = _scheduleEta();
+        $.pendingVotingModule = _votingModule;
+        $.pendingVotingModuleEta = eta;
+        emit VotingModuleScheduled(_votingModule, eta);
+    }
+
+    /// @notice Applies the scheduled voting module once its delay has elapsed (callable by anyone)
+    function executeVotingModule() external {
+        AbstractDistributionManagerStorage storage $ = _getAbstractDistributionManagerStorage();
+        uint256 eta = $.pendingVotingModuleEta;
+        if (eta == 0) revert NothingScheduled();
+        if (block.timestamp < eta) revert TimelockNotElapsed();
+        address next = $.pendingVotingModule;
+        $.pendingVotingModule = address(0);
+        $.pendingVotingModuleEta = 0;
+        _setVotingModule(next);
+    }
+
+    /// @notice Cancels the scheduled voting module change
+    function cancelVotingModule() external onlyOwner {
+        AbstractDistributionManagerStorage storage $ = _getAbstractDistributionManagerStorage();
+        if ($.pendingVotingModuleEta == 0) revert NothingScheduled();
+        address cancelled = $.pendingVotingModule;
+        $.pendingVotingModule = address(0);
+        $.pendingVotingModuleEta = 0;
+        emit VotingModuleCancelled(cancelled);
+    }
+
+    function _setVotingModule(address _votingModule) private {
         if (_votingModule == address(0)) revert ZeroAddress();
         _getAbstractDistributionManagerStorage().votingModule = IVotingModule(_votingModule);
         emit VotingModuleSet(_votingModule);

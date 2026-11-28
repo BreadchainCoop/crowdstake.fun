@@ -23,7 +23,11 @@ import { ActionButton } from "@/components/dapp/action-button";
 import { TxStatus } from "@/components/dapp/tx-status";
 import { InstanceShareCard } from "@/components/dapp/instance-share-card";
 import { DurationInput } from "@/components/dapp/duration-input";
-import { useDeployInstance, useDeployerPoolSupport } from "@/hooks/use-deploy";
+import {
+  useDeployInstance,
+  useDeployerConfigDelaySupport,
+  useDeployerPoolSupport,
+} from "@/hooks/use-deploy";
 import {
   useDeployFamily,
   usePendingFamily,
@@ -52,6 +56,14 @@ import { SafeImage } from "@/components/dapp/safe-image";
 import { ChainSelect } from "./_components/chain-select";
 import { ChainChecklist } from "./_components/chain-checklist";
 import { FamilySuccessCard } from "./_components/family-success-card";
+
+/** Change-delay presets offered by the wizard: [days, label]. */
+const CHANGE_DELAY_PRESETS = [
+  [0, "None"],
+  [7, "7 days"],
+  [14, "14 days"],
+  [30, "30 days"],
+] as const;
 
 export default function DeployPage() {
   return (
@@ -83,6 +95,9 @@ function DeployForm() {
   // run keeps every sibling consistent by feeding this ONE flag to each
   // chain's deploy (see use-deploy-family) — consistency is enforced here.
   const [issueToken, setIssueToken] = useState(false);
+  // Opt-in delay (days) on changing the voting module / distribution
+  // strategies after deploy. 0 = none (the owner can change them immediately).
+  const [delayDays, setDelayDays] = useState(0);
   const [cycleSeconds, setCycleSeconds] = useState(0);
   const [owner, setOwner] = useState("");
 
@@ -131,6 +146,8 @@ function DeployForm() {
       // Records saved before pool mode existed were all token deploys — a
       // missing flag means TRUE here (new deploys default to pool = false).
       setIssueToken(p.issueToken ?? true);
+      // Records saved before the delay option existed deployed with none.
+      setDelayDays(Math.round((p.configDelaySeconds ?? 0) / 86400));
       setOwner(p.owner);
       setMaxPoints(p.maxVotingPoints);
       setCycleSeconds(p.cycleSeconds);
@@ -191,6 +208,16 @@ function DeployForm() {
   useEffect(() => {
     if (poolUnsupported) setIssueToken(true);
   }, [poolUnsupported]);
+
+  // Same gate for the opt-in change delay: deployers that predate it lack the
+  // deploy(Params, uint256) overload, so hide the option and deploy without a
+  // delay there (the family hook also re-checks each chain before sending).
+  const delaySupport = useDeployerConfigDelaySupport(gateChainId);
+  const delayUnsupported = delaySupport.supported === false;
+  useEffect(() => {
+    if (delayUnsupported) setDelayDays(0);
+  }, [delayUnsupported]);
+  const configDelaySeconds = delayDays * 86400;
 
   const toggleChain = (chainId: number) =>
     setSelectedChains((prev) =>
@@ -322,6 +349,7 @@ function DeployForm() {
       tokenImageURI: tokenImg.trim(),
       bannerImageURI: bannerImg.trim(),
       issueToken,
+      configDelaySeconds,
       cycleSeconds,
       salt,
       chainIds: selectedChains,
@@ -337,6 +365,7 @@ function DeployForm() {
     name,
     effectiveSymbol,
     issueToken,
+    configDelaySeconds,
     pointsValid,
     cleanPoints,
     registryCode,
@@ -501,6 +530,7 @@ function DeployForm() {
       bannerImageURI: bannerImg.trim(),
       crossChain: false,
       issueToken,
+      configDelay: BigInt(configDelaySeconds),
     });
   };
 
@@ -758,6 +788,36 @@ function DeployForm() {
               : "Half of each cycle's yield is split by votes, the other half evenly across all recipients."}
         </Caption>
       </div>
+
+      {!delayUnsupported && (
+        <div className="mb-4">
+          <Caption className="text-surface-grey-2 mb-1.5 block">
+            Change delay
+          </Caption>
+          <div className="border-paper-2 inline-flex flex-wrap rounded-xl border p-1">
+            {CHANGE_DELAY_PRESETS.map(([days, label]) => (
+              <button
+                key={days}
+                type="button"
+                disabled={extend !== null}
+                onClick={() => setDelayDays(days)}
+                className={`rounded-lg px-4 py-1.5 text-sm font-semibold transition-colors disabled:cursor-not-allowed ${
+                  delayDays === days
+                    ? "bg-core-orange text-white"
+                    : "text-surface-grey-2 hover:text-text-standard"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <Caption className="text-surface-grey mt-1.5 block">
+            {delayDays === 0
+              ? "No delay: the owner can change how yield is distributed (the voting module or distribution strategy) immediately."
+              : `Any change to how yield is distributed is announced on-chain and only takes effect ${delayDays} days later, so members can see it coming and withdraw if they disagree. The owner can lengthen this later but never shorten it.`}
+          </Caption>
+        </div>
+      )}
 
       <ArtworkFields
         tokenImg={tokenImg}

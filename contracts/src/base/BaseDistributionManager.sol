@@ -24,6 +24,10 @@ contract BaseDistributionManager is AbstractDistributionManager, ReentrancyGuard
     struct BaseDistributionManagerStorage {
         /// @notice The single strategy that receives all claimed yield
         IDistributionStrategy distributionStrategy;
+        /// @notice Strategy scheduled to replace the current one
+        IDistributionStrategy pendingStrategy;
+        /// @notice Timestamp after which the pending strategy can be applied (0 = none)
+        uint256 pendingStrategyEta;
     }
 
     // keccak256(abi.encode(uint256(keccak256("crowdstake.storage.BaseDistributionManager")) - 1)) & ~bytes32(uint256(0xff))
@@ -43,6 +47,16 @@ contract BaseDistributionManager is AbstractDistributionManager, ReentrancyGuard
         return _getBaseDistributionManagerStorage().distributionStrategy;
     }
 
+    /// @notice Strategy scheduled to replace the current one (address(0) if none)
+    function pendingStrategy() public view returns (IDistributionStrategy) {
+        return _getBaseDistributionManagerStorage().pendingStrategy;
+    }
+
+    /// @notice Timestamp after which the pending strategy can be applied (0 if none)
+    function pendingStrategyEta() public view returns (uint256) {
+        return _getBaseDistributionManagerStorage().pendingStrategyEta;
+    }
+
     // ============ Errors ============
 
     /// @notice Thrown when no distribution strategy has been configured
@@ -52,6 +66,12 @@ contract BaseDistributionManager is AbstractDistributionManager, ReentrancyGuard
 
     /// @notice Emitted when the distribution strategy is set or changed
     event StrategySet(address indexed strategy);
+
+    /// @notice Emitted when a strategy change is scheduled
+    event StrategyScheduled(address indexed strategy, uint256 eta);
+
+    /// @notice Emitted when a scheduled strategy change is cancelled
+    event StrategyCancelled(address indexed strategy);
 
     /// @notice Initializes the BaseDistributionManager with a single distribution strategy.
     /// @dev Classic token path: the yield module defaults to the base token. Byte-identical to
@@ -115,9 +135,47 @@ contract BaseDistributionManager is AbstractDistributionManager, ReentrancyGuard
         }
     }
 
-    /// @notice Sets the distribution strategy
-    /// @param _strategy Address of the distribution strategy
-    function setDistributionStrategy(address _strategy) external onlyOwner {
+    /// @notice Sets the distribution strategy immediately (only while no config delay is enabled)
+    /// @param _strategy Address of the strategy contract
+    function setDistributionStrategy(address _strategy) external onlyOwner onlyWithoutDelay {
+        _setStrategy(_strategy);
+    }
+
+    /// @notice Schedules a distribution strategy change, applicable after {configDelay} (requires a delay)
+    /// @dev Replaces any change already scheduled (restarting the delay)
+    /// @param _strategy Address of the new strategy contract
+    function scheduleDistributionStrategy(address _strategy) external onlyOwner {
+        if (_strategy == address(0)) revert ZeroAddress();
+        BaseDistributionManagerStorage storage $ = _getBaseDistributionManagerStorage();
+        uint256 eta = _scheduleEta();
+        $.pendingStrategy = IDistributionStrategy(_strategy);
+        $.pendingStrategyEta = eta;
+        emit StrategyScheduled(_strategy, eta);
+    }
+
+    /// @notice Applies the scheduled strategy once its delay has elapsed (callable by anyone)
+    function executeDistributionStrategy() external {
+        BaseDistributionManagerStorage storage $ = _getBaseDistributionManagerStorage();
+        uint256 eta = $.pendingStrategyEta;
+        if (eta == 0) revert NothingScheduled();
+        if (block.timestamp < eta) revert TimelockNotElapsed();
+        address next = address($.pendingStrategy);
+        $.pendingStrategy = IDistributionStrategy(address(0));
+        $.pendingStrategyEta = 0;
+        _setStrategy(next);
+    }
+
+    /// @notice Cancels the scheduled strategy change
+    function cancelDistributionStrategy() external onlyOwner {
+        BaseDistributionManagerStorage storage $ = _getBaseDistributionManagerStorage();
+        if ($.pendingStrategyEta == 0) revert NothingScheduled();
+        address cancelled = address($.pendingStrategy);
+        $.pendingStrategy = IDistributionStrategy(address(0));
+        $.pendingStrategyEta = 0;
+        emit StrategyCancelled(cancelled);
+    }
+
+    function _setStrategy(address _strategy) private {
         if (_strategy == address(0)) revert ZeroAddress();
         _getBaseDistributionManagerStorage().distributionStrategy = IDistributionStrategy(_strategy);
         emit StrategySet(_strategy);

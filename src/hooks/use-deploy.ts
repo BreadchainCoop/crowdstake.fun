@@ -50,11 +50,31 @@ export interface DeployerPoolSupport {
  * through, so classify with BaseError.walk and retry non-revert errors.
  */
 export function useDeployerPoolSupport(chainId: number): DeployerPoolSupport {
+  return useDeployerCapability(chainId, "supportsPoolMode");
+}
+
+/**
+ * Feature-detect whether a chain's pinned deployer has the opt-in config delay
+ * overload, deploy(Params, uint256 configDelay). Same probe-and-revert pattern
+ * as useDeployerPoolSupport: older deployers lack supportsConfigDelay() and the
+ * read reverts, so the wizard hides the delay option and deploys without one.
+ */
+export function useDeployerConfigDelaySupport(
+  chainId: number,
+): DeployerPoolSupport {
+  return useDeployerCapability(chainId, "supportsConfigDelay");
+}
+
+/** Shared capability probe: true / false (reverted) / undefined (pending). */
+function useDeployerCapability(
+  chainId: number,
+  functionName: "supportsPoolMode" | "supportsConfigDelay",
+): DeployerPoolSupport {
   const deployer = CHAINS[chainId]?.deployer ?? undefined;
   const read = useReadContract({
     address: deployer,
     abi: deployerAbi,
-    functionName: "supportsPoolMode",
+    functionName,
     chainId,
     query: {
       enabled: Boolean(deployer),
@@ -93,6 +113,32 @@ export interface DeployParams {
   // Issue a transferable ERC-20? Default FALSE = pool mode (a StakePool sits
   // at the instance's token slot — deposits tracked, no token minted).
   issueToken?: boolean;
+  // Opt-in delay (seconds) on changing the instance's voting module /
+  // distribution strategies. 0 / undefined = none (the classic deploy call).
+  // Only send > 0 to a deployer where useDeployerConfigDelaySupport is true.
+  configDelay?: bigint;
+}
+
+/** The 14-field Params tuple shared by both deploy() overloads. */
+export function toDeployTuple(p: DeployParams) {
+  return {
+    owner: p.owner,
+    cycleLength: p.cycleLength,
+    tokenName: p.tokenName,
+    tokenSymbol: p.tokenSymbol,
+    maxVotingPoints: p.maxVotingPoints,
+    salt: p.salt,
+    registryKind: p.registryKind ?? 0,
+    initialRecipients: p.initialRecipients ?? [],
+    proposalExpiry: p.proposalExpiry ?? 0n,
+    distributionKind: p.distributionKind ?? 0,
+    tokenImageURI: p.tokenImageURI ?? "",
+    bannerImageURI: p.bannerImageURI ?? "",
+    crossChain: p.crossChain ?? false,
+    // Default FALSE = pool mode (no token issued) — the struct's zero value,
+    // matching the contract's own default.
+    issueToken: p.issueToken ?? false,
+  };
 }
 
 /** Decode the deployed instance out of a receipt's SystemDeployed event. */
@@ -184,32 +230,25 @@ export function useDeployInstance() {
     setHash(undefined);
     setIsSigning(true);
     try {
-      const h = await sendSponsored({
-        chainId,
-        address: deployer,
-        abi: deployerAbi,
-        functionName: "deploy",
-        args: [
-          {
-            owner: p.owner,
-            cycleLength: p.cycleLength,
-            tokenName: p.tokenName,
-            tokenSymbol: p.tokenSymbol,
-            maxVotingPoints: p.maxVotingPoints,
-            salt: p.salt,
-            registryKind: p.registryKind ?? 0,
-            initialRecipients: p.initialRecipients ?? [],
-            proposalExpiry: p.proposalExpiry ?? 0n,
-            distributionKind: p.distributionKind ?? 0,
-            tokenImageURI: p.tokenImageURI ?? "",
-            bannerImageURI: p.bannerImageURI ?? "",
-            crossChain: p.crossChain ?? false,
-            // Default FALSE = pool mode (no token issued) — the struct's
-            // zero value, matching the contract's own default.
-            issueToken: p.issueToken ?? false,
-          },
-        ],
-      });
+      const tuple = toDeployTuple(p);
+      // No delay → the classic single-arg overload (works on every deployer);
+      // a delay → the two-arg overload (only on supportsConfigDelay deployers).
+      const h =
+        p.configDelay && p.configDelay > 0n
+          ? await sendSponsored({
+              chainId,
+              address: deployer,
+              abi: deployerAbi,
+              functionName: "deploy",
+              args: [tuple, p.configDelay],
+            })
+          : await sendSponsored({
+              chainId,
+              address: deployer,
+              abi: deployerAbi,
+              functionName: "deploy",
+              args: [tuple],
+            });
       setHash(h);
       return h;
     } catch (e) {
