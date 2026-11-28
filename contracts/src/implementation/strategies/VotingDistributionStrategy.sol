@@ -60,6 +60,8 @@ contract VotingDistributionStrategy is AbstractDistributionStrategy {
         if (amount < recipients.length) revert InsufficientYieldForRecipients();
 
         uint256[] memory currentVotes = votingModule().getCurrentVotingDistribution();
+        // BasisPointsVotingModule returns tallies aligned to the live registry (keyed by
+        // recipient address), so this guard only trips for a misbehaving voting module.
         if (currentVotes.length != recipients.length) revert InvalidVotesLength();
 
         uint256 totalVotes = 0;

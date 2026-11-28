@@ -19,8 +19,10 @@ contract BasisPointsVotingModule is AbstractVotingModule {
         /// @notice Maximum points that can be allocated to a single recipient
         /// @dev Configurable per implementation to control vote distribution
         uint256 maxPoints;
-        /// @notice Vote distribution across projects for each cycle
-        /// @dev cycle => array of weighted votes per project
+        /// @notice LEGACY index-keyed vote tallies (cycle => weighted votes by registry position)
+        /// @dev No longer written. Kept in place for storage-layout safety and so votes cast
+        ///      before the upgrade to address-keyed tallies (see recipientTallies) still count
+        ///      and can be recast. Read only through _alignedDistribution.
         mapping(uint256 => uint256[]) projectDistributions;
         /// @notice Tracks voting power used by each voter in each cycle
         /// @dev cycle => voter => voting power used
@@ -32,6 +34,15 @@ contract BasisPointsVotingModule is AbstractVotingModule {
         /// @dev cycle => voter => allocations. Recasts subtract these stored values (never a
         ///      recomputation), eliminating integer-rounding underflow on recast.
         mapping(uint256 => mapping(address => uint256[])) voterCycleAllocations;
+        // ---- Appended: address-keyed tallies (layout-safe; new fields go at the end) ----
+        /// @notice Weighted votes per recipient ADDRESS for each cycle
+        /// @dev cycle => recipient => weighted votes. Keyed by address so a registry change
+        ///      mid-cycle can never shift votes onto a different recipient.
+        mapping(uint256 => mapping(address => uint256)) recipientTallies;
+        /// @notice The recipient each of a voter's stored allocations was applied to
+        /// @dev cycle => voter => recipients (parallel to voterCycleAllocations). Empty for a
+        ///      vote cast before the upgrade, which marks it as a legacy index-keyed vote.
+        mapping(uint256 => mapping(address => address[])) voterCycleRecipients;
     }
 
     // keccak256(abi.encode(uint256(keccak256("crowdstake.storage.BasisPointsVotingModule")) - 1)) & ~bytes32(uint256(0xff))
@@ -52,10 +63,23 @@ contract BasisPointsVotingModule is AbstractVotingModule {
         return _getBasisPointsVotingModuleStorage().maxPoints;
     }
 
-    /// @notice Vote distribution across projects for each cycle
-    /// @dev cycle => array of weighted votes per project
+    /// @notice Weighted votes for the recipient at `index` in the LIVE registry order
+    /// @dev Same alignment as getProjectDistributions(cycle)[index]. Reverts if `index` is
+    ///      outside the current recipient list.
     function projectDistributions(uint256 cycle, uint256 index) public view returns (uint256) {
-        return _getBasisPointsVotingModuleStorage().projectDistributions[cycle][index];
+        return _alignedDistribution(cycle)[index];
+    }
+
+    /// @notice Weighted votes cast for `recipient` in `cycle` (address-keyed tally)
+    /// @dev Excludes any legacy index-keyed votes from a cycle that straddled the upgrade.
+    function recipientTally(uint256 cycle, address recipient) public view returns (uint256) {
+        return _getBasisPointsVotingModuleStorage().recipientTallies[cycle][recipient];
+    }
+
+    /// @notice The recipient a voter's `index`-th stored allocation was applied to
+    /// @dev cycle => voter => recipients (parallel to voterCycleAllocations)
+    function voterCycleRecipients(uint256 cycle, address voter, uint256 index) public view returns (address) {
+        return _getBasisPointsVotingModuleStorage().voterCycleRecipients[cycle][voter][index];
     }
 
     /// @notice Tracks voting power used by each voter in each cycle
@@ -285,19 +309,24 @@ contract BasisPointsVotingModule is AbstractVotingModule {
     // ============ View Functions ============
 
     /// @notice Gets the current voting distribution for the active cycle
-    /// @dev Returns the array of weighted votes for each project in the current cycle
-    /// @return Array of vote weights for each project
+    /// @dev Returns one entry per recipient in the LIVE registry order, so its length always
+    ///      equals getRecipientCount(). Tallies are keyed by recipient address: votes for a
+    ///      recipient removed mid-cycle drop out of this cycle's distribution, and a recipient
+    ///      added mid-cycle only receives votes cast after it was added. Before anyone votes,
+    ///      every entry is 0.
+    /// @return Array of vote weights, aligned with recipientRegistry().getRecipients()
     function getCurrentVotingDistribution() external view returns (uint256[] memory) {
-        uint256 currentCycle = cycleModule().getCurrentCycle();
-        return _getBasisPointsVotingModuleStorage().projectDistributions[currentCycle];
+        return _alignedDistribution(cycleModule().getCurrentCycle());
     }
 
     /// @notice Gets the vote distribution for a specific cycle
-    /// @dev Returns the weighted vote totals for each recipient
+    /// @dev Aligned with the LIVE registry order (see getCurrentVotingDistribution). For a past
+    ///      cycle, recipients removed since then are omitted; use recipientTally for an exact
+    ///      per-address lookup.
     /// @param cycle The cycle number to check
-    /// @return Array of weighted vote totals for each recipient
+    /// @return Array of weighted vote totals, aligned with recipientRegistry().getRecipients()
     function getProjectDistributions(uint256 cycle) external view returns (uint256[] memory) {
-        return _getBasisPointsVotingModuleStorage().projectDistributions[cycle];
+        return _alignedDistribution(cycle);
     }
 
     // ============ Admin Functions ============
@@ -313,28 +342,28 @@ contract BasisPointsVotingModule is AbstractVotingModule {
     // ============ Internal Functions ============
 
     /// @notice Processes and records a vote
-    /// @dev Updates project distributions and cycle voting power. Handles vote recasting by replacing previous vote.
-    ///      Stores the EXACT applied allocations and subtracts those on recast (never a
-    ///      recomputation), so rounding can never underflow projectDistributions.
+    /// @dev Points are positional against the registry AT VOTE TIME; each allocation is
+    ///      recorded against that recipient's ADDRESS (recipientTallies), so later registry
+    ///      changes in the same cycle cannot move it onto another recipient. Handles recasts by
+    ///      subtracting the EXACT stored allocations from the recipients they were applied to
+    ///      (never a recomputation), so rounding can never underflow a tally.
     /// @param voter Address of the voter
-    /// @param points Array of points allocated to each recipient
+    /// @param points Array of points allocated to each recipient (registry order)
     /// @param votingPower Total voting power of the voter
     function _processVote(address voter, uint256[] memory points, uint256 votingPower) internal virtual override {
         AbstractVotingModuleStorage storage base = _getAbstractVotingModuleStorage();
         BasisPointsVotingModuleStorage storage $ = _getBasisPointsVotingModuleStorage();
         uint256 currentCycle = base.cycleModule.getCurrentCycle();
 
+        address[] memory recipients = base.recipientRegistry.getRecipients();
+        if (points.length != recipients.length) revert InvalidPointsDistribution();
+
         // Check if voter has already voted in this cycle and revert their previous vote
         uint256 previousVotingPower = $.voterCyclePower[currentCycle][voter];
         if (previousVotingPower > 0) {
             // Revert previous vote's impact on total voting power
             base.totalCycleVotingPower[currentCycle] -= previousVotingPower;
-
-            // Revert previous vote's impact on project distributions — the exact stored values
-            uint256[] storage previousAllocations = $.voterCycleAllocations[currentCycle][voter];
-            for (uint256 i = 0; i < previousAllocations.length; i++) {
-                $.projectDistributions[currentCycle][i] -= previousAllocations[i];
-            }
+            _revertPreviousAllocations($, currentCycle, voter);
         }
 
         // Apply new vote
@@ -346,26 +375,60 @@ contract BasisPointsVotingModule is AbstractVotingModule {
             totalPoints += points[i];
         }
 
-        // Store voter's current voting power, points and exact allocations, and update
-        // project distributions
+        // Store voter's current voting power, points, exact allocations and the recipient
+        // each allocation went to, and update the address-keyed tallies
         $.voterCyclePower[currentCycle][voter] = votingPower;
         delete $.voterCyclePoints[currentCycle][voter]; // Clear previous points array
         delete $.voterCycleAllocations[currentCycle][voter]; // Clear previous allocations array
+        delete $.voterCycleRecipients[currentCycle][voter]; // Clear previous recipients array
         for (uint256 i = 0; i < points.length; i++) {
             $.voterCyclePoints[currentCycle][voter].push(points[i]);
 
-            // Calculate and update project distributions in same loop for gas efficiency
             uint256 allocation = (points[i] * votingPower * PRECISION) / totalPoints / PRECISION;
             $.voterCycleAllocations[currentCycle][voter].push(allocation);
-            if (i >= $.projectDistributions[currentCycle].length) {
-                $.projectDistributions[currentCycle].push(allocation);
-            } else {
-                $.projectDistributions[currentCycle][i] += allocation;
-            }
+            $.voterCycleRecipients[currentCycle][voter].push(recipients[i]);
+            $.recipientTallies[currentCycle][recipients[i]] += allocation;
         }
 
         // Update last voted block number
         base.accountLastVotedBlock[voter] = block.number;
+    }
+
+    /// @dev Subtracts a voter's previously applied allocations for `cycle`. Address-keyed
+    ///      votes are subtracted from the recipients they were applied to. A vote cast before
+    ///      the upgrade (allocations stored, no recipients stored) is subtracted positionally
+    ///      from the legacy index-keyed array it was added to.
+    function _revertPreviousAllocations(BasisPointsVotingModuleStorage storage $, uint256 cycle, address voter)
+        private
+    {
+        uint256[] storage previousAllocations = $.voterCycleAllocations[cycle][voter];
+        address[] storage previousRecipients = $.voterCycleRecipients[cycle][voter];
+        if (previousRecipients.length == previousAllocations.length) {
+            for (uint256 i = 0; i < previousAllocations.length; i++) {
+                $.recipientTallies[cycle][previousRecipients[i]] -= previousAllocations[i];
+            }
+        } else {
+            uint256[] storage legacy = $.projectDistributions[cycle];
+            for (uint256 i = 0; i < previousAllocations.length; i++) {
+                legacy[i] -= previousAllocations[i];
+            }
+        }
+    }
+
+    /// @dev Weighted votes for `cycle`, one entry per recipient in the LIVE registry order.
+    ///      Adds any legacy index-keyed votes from a cycle that straddled the upgrade by
+    ///      position (exactly how they were counted before the upgrade).
+    function _alignedDistribution(uint256 cycle) internal view returns (uint256[] memory out) {
+        BasisPointsVotingModuleStorage storage $ = _getBasisPointsVotingModuleStorage();
+        address[] memory recips = _getAbstractVotingModuleStorage().recipientRegistry.getRecipients();
+        uint256[] storage legacy = $.projectDistributions[cycle];
+        uint256 legacyLength = legacy.length;
+
+        out = new uint256[](recips.length);
+        for (uint256 i = 0; i < recips.length; i++) {
+            out[i] = $.recipientTallies[cycle][recips[i]];
+            if (i < legacyLength) out[i] += legacy[i];
+        }
     }
 
     /// @dev Identity-maps the signed (recipients, points) pairs onto the LOCAL registry order.
