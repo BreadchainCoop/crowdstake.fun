@@ -126,10 +126,11 @@ contract VotingModuleTest is Test {
         recipients[2] = address(0x333);
         recipientRegistry = new MockRecipientRegistry(recipients);
 
-        // Deploy voting power strategy
-        tokenStrategy = new TokenBasedVotingPower(IVotes(address(token)));
-
         // Deploy utility contracts
+
+        // Start the cycle one block after the initial mints so the cycle-start snapshot
+        // used by TokenBasedVotingPower includes them.
+        vm.roll(block.number + 1);
 
         // Deploy and initialize cycle module via proxy
         {
@@ -138,6 +139,9 @@ contract VotingModuleTest is Test {
                 abi.encodeWithSelector(AbstractCycleModule.initialize.selector, 1000, address(this));
             cycleModule = CycleModule(address(new ERC1967Proxy(address(cycleImpl), cycleInit)));
         }
+
+        // Deploy voting power strategy (snapshots votes at the block before the cycle start)
+        tokenStrategy = new TokenBasedVotingPower(IVotes(address(token)), cycleModule);
 
         // Deploy mock distribution module (derives recipientRegistry and cycleModule)
         distributionModule = new MockDistributionModule(address(recipientRegistry), address(cycleModule));
