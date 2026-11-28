@@ -135,19 +135,19 @@ contract BaseDistributionManager is AbstractDistributionManager, ReentrancyGuard
         }
     }
 
-    /// @notice Sets the distribution strategy immediately (initial wiring only)
+    /// @notice Sets the distribution strategy immediately (only while no config delay is enabled)
     /// @param _strategy Address of the strategy contract
-    function setDistributionStrategy(address _strategy) external onlyOwner onlyDuringWiring {
+    function setDistributionStrategy(address _strategy) external onlyOwner onlyWithoutDelay {
         _setStrategy(_strategy);
     }
 
-    /// @notice Schedules a distribution strategy change, applicable after CONFIG_DELAY
+    /// @notice Schedules a distribution strategy change, applicable after {configDelay} (requires a delay)
     /// @dev Replaces any change already scheduled (restarting the delay)
     /// @param _strategy Address of the new strategy contract
     function scheduleDistributionStrategy(address _strategy) external onlyOwner {
         if (_strategy == address(0)) revert ZeroAddress();
         BaseDistributionManagerStorage storage $ = _getBaseDistributionManagerStorage();
-        uint256 eta = block.timestamp + CONFIG_DELAY;
+        uint256 eta = _scheduleEta();
         $.pendingStrategy = IDistributionStrategy(_strategy);
         $.pendingStrategyEta = eta;
         emit StrategyScheduled(_strategy, eta);

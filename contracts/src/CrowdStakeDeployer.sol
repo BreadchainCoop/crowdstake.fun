@@ -244,14 +244,25 @@ contract CrowdStakeDeployer {
     }
 
     /// @notice Deploy a full, working CrowdStake instance in one transaction.
+    /// @dev No config delay: the instance owner can change the voting module / strategies
+    ///      immediately (and can opt into a delay later via increaseConfigDelay).
     function deploy(Params calldata p) external returns (Instance memory) {
-        return _deploy(p, msg.sender);
+        return _deploy(p, msg.sender, 0);
+    }
+
+    /// @notice Deploy an instance with an opt-in delay on changing where yield is routed.
+    /// @param p Deployment parameters
+    /// @param configDelay Seconds a voting-module / strategy change must wait after being
+    ///        scheduled (0 = none; max AbstractDistributionManager.MAX_CONFIG_DELAY). The delay can
+    ///        later be raised by the owner but never lowered.
+    function deploy(Params calldata p, uint256 configDelay) external returns (Instance memory) {
+        return _deploy(p, msg.sender, configDelay);
     }
 
     /// @dev Shared deploy body. `creator` is the ORIGINAL caller (msg.sender of the public
     ///      entrypoint) so family scoping/salting/events stay correct even when invoked through the
     ///      legacy overload — never read msg.sender here (it would be `this` on a self-call).
-    function _deploy(Params memory p, address creator) internal returns (Instance memory inst) {
+    function _deploy(Params memory p, address creator, uint256 configDelay) internal returns (Instance memory inst) {
         if (p.owner == address(0)) revert ZeroOwner();
         if (p.cycleLength == 0) revert ZeroCycleLength();
         if (p.registryKind > uint8(RegistryKind.Voting)) revert InvalidRegistryKind();
@@ -291,12 +302,11 @@ contract CrowdStakeDeployer {
         }
 
         bytes32 baseSalt = keccak256(abi.encodePacked(p.salt, creator));
-        address self = address(this);
 
         // 1. Cycle module (deployer-owned for wiring).
         inst.cycleModule = FACTORY.create(
             CYCLE_BEACON,
-            abi.encodeWithSelector(AbstractCycleModule.initialize.selector, p.cycleLength, self),
+            abi.encodeWithSelector(AbstractCycleModule.initialize.selector, p.cycleLength, address(this)),
             keccak256(abi.encodePacked(baseSalt, "cycle"))
         );
 
@@ -339,14 +349,14 @@ contract CrowdStakeDeployer {
         if (p.issueToken) {
             inst.token = FACTORY.createToken(
                 TOKEN_BEACON,
-                abi.encodeWithSelector(SexyDaiYield.initialize.selector, p.tokenName, p.tokenSymbol, self),
+                abi.encodeWithSelector(SexyDaiYield.initialize.selector, p.tokenName, p.tokenSymbol, address(this)),
                 keccak256(abi.encodePacked(baseSalt, "token"))
             );
             distributedAsset = inst.token;
         } else {
             inst.token = FACTORY.createToken(
                 POOL_BEACON,
-                abi.encodeWithSignature("initialize(string,string,address)", p.tokenName, p.tokenSymbol, self),
+                abi.encodeWithSignature("initialize(string,string,address)", p.tokenName, p.tokenSymbol, address(this)),
                 keccak256(abi.encodePacked(baseSalt, "token"))
             );
             distributedAsset = IStakePool(inst.token).underlyingAsset();
@@ -368,12 +378,12 @@ contract CrowdStakeDeployer {
         //      address(0), which the DM resolves to baseToken — byte-identical to the classic path.
         address yieldModule = p.issueToken ? address(0) : inst.token;
         if (p.distributionKind == uint8(DistributionKind.Proportional)) {
-            _deployProportional(inst, baseSalt, self, p.owner, distributedAsset, yieldModule);
+            _deployProportional(inst, baseSalt, address(this), p.owner, distributedAsset, yieldModule);
         } else {
             _deployMulti(
                 inst,
                 baseSalt,
-                self,
+                address(this),
                 p.owner,
                 distributedAsset,
                 yieldModule,
@@ -398,26 +408,7 @@ contract CrowdStakeDeployer {
             keccak256(abi.encodePacked(baseSalt, "voting"))
         );
 
-        // Wire shared references + authorise the manager as the yield surface's yield claimer.
-        // setYieldClaimer(address) has the same signature on the token and the pool.
-        AbstractDistributionManager(inst.distributionManager).setVotingModule(inst.votingModule);
-        AbstractCycleModule(inst.cycleModule).setDistributionManager(inst.distributionManager);
-        IYieldSurface(inst.token).setYieldClaimer(inst.distributionManager);
-
-        // Seed instance artwork on the distribution manager while still owner-of-record.
-        if (bytes(p.tokenImageURI).length != 0 || bytes(p.bannerImageURI).length != 0) {
-            AbstractDistributionManager(inst.distributionManager).setInstanceMetadata(p.tokenImageURI, p.bannerImageURI);
-        }
-
-        // Close the immediate-wiring window: from here on, changing where yield is routed
-        // (voting module, strategies) goes through the distribution manager's timelock.
-        AbstractDistributionManager(inst.distributionManager).finalizeWiring();
-
-        // Hand the temporarily-owned contracts to the final owner.
-        // transferOwnership(address) has the same signature on the token and the pool.
-        IYieldSurface(inst.token).transferOwnership(p.owner);
-        AbstractDistributionManager(inst.distributionManager).transferOwnership(p.owner);
-        AbstractCycleModule(inst.cycleModule).transferOwnership(p.owner);
+        _wireAndHandOver(inst, p, configDelay);
 
         // Record the family sibling only after full wiring, so a resolved instance is usable.
         if (p.crossChain) {
@@ -455,8 +446,36 @@ contract CrowdStakeDeployer {
                 crossChain: legacy.crossChain,
                 issueToken: true // legacy callers always got a classic token instance
             }),
-            msg.sender
+            msg.sender,
+            0
         );
+    }
+
+    /// @dev Final wiring + optional config delay + ownership handover. Split out of {_deploy}
+    ///      to keep its stack within limits.
+    function _wireAndHandOver(Instance memory inst, Params memory p, uint256 configDelay) private {
+        // Wire shared references + authorise the manager as the yield surface's yield claimer.
+        // setYieldClaimer(address) has the same signature on the token and the pool.
+        AbstractDistributionManager(inst.distributionManager).setVotingModule(inst.votingModule);
+        AbstractCycleModule(inst.cycleModule).setDistributionManager(inst.distributionManager);
+        IYieldSurface(inst.token).setYieldClaimer(inst.distributionManager);
+
+        // Seed instance artwork on the distribution manager while still owner-of-record.
+        if (bytes(p.tokenImageURI).length != 0 || bytes(p.bannerImageURI).length != 0) {
+            AbstractDistributionManager(inst.distributionManager).setInstanceMetadata(p.tokenImageURI, p.bannerImageURI);
+        }
+
+        // Opt-in: enable the delay on routing changes (voting module, strategies) after all
+        // immediate wiring above, while the deployer is still owner-of-record.
+        if (configDelay != 0) {
+            AbstractDistributionManager(inst.distributionManager).increaseConfigDelay(configDelay);
+        }
+
+        // Hand the temporarily-owned contracts to the final owner.
+        // transferOwnership(address) has the same signature on the token and the pool.
+        IYieldSurface(inst.token).transferOwnership(p.owner);
+        AbstractDistributionManager(inst.distributionManager).transferOwnership(p.owner);
+        AbstractCycleModule(inst.cycleModule).transferOwnership(p.owner);
     }
 
     /// @dev Proportional: BaseDistributionManager (single strategy) + VotingDistributionStrategy.

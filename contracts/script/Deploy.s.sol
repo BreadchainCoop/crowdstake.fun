@@ -291,9 +291,6 @@ contract Deploy is Script {
             "Deploy: distributionManager not wired on cycleModule"
         );
 
-        // Close the immediate-wiring window; later changes go through the DM timelock.
-        AbstractDistributionManager(distributionManager).finalizeWiring();
-
         if (p.owner != p.deployer) {
             AbstractDistributionManager(distributionManager).transferOwnership(p.owner);
             AbstractCycleModule(cycleModule).transferOwnership(p.owner);

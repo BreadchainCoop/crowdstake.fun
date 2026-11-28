@@ -21,8 +21,9 @@ import {PoolNativeYield} from "../src/implementation/pool/PoolNativeYield.sol";
 import {IDistributionStrategy} from "../src/interfaces/IDistributionStrategy.sol";
 import {IDistributionManager} from "../src/interfaces/IDistributionManager.sol";
 
-/// @notice The instance owner must not be able to redirect yield instantly: after initial wiring,
-///         the voting module and distribution strategies only change through a CONFIG_DELAY timelock.
+/// @notice Opt-in config delay: by default the instance owner can change the voting module and
+///         strategies immediately; a deployer (or owner) can enable a delay, after which those changes
+///         must be scheduled and wait it out. The delay can be raised but never lowered.
 contract DistributionManagerTimelockTest is Test {
     CrowdStakeDeployer internal deployer;
 
@@ -32,8 +33,7 @@ contract DistributionManagerTimelockTest is Test {
     address internal constant ATTACKER_STRATEGY = address(0xBAD);
     address internal constant ANYONE = address(0xA11CE);
 
-    // keccak256(abi.encode(uint256(keccak256("crowdstake.storage.AbstractDistributionManager")) - 1)) & ~0xff
-    bytes32 internal constant DM_STORAGE = 0xc2850815a6e927da2b1ca8295fc9771026b76fea1a2c1c5ac7766e070eed3b00;
+    uint256 internal constant DELAY = 14 days;
 
     function setUp() public {
         CrowdStakeFactory factory = new CrowdStakeFactory(address(this));
@@ -85,7 +85,7 @@ contract DistributionManagerTimelockTest is Test {
         });
     }
 
-    /// A freshly initialized BaseDistributionManager owned by this test (wiring still open).
+    /// A freshly initialized BaseDistributionManager owned by this test (no config delay).
     function _freshBaseDM() internal returns (BaseDistributionManager dm) {
         BaseDistributionManager impl = new BaseDistributionManager();
         bytes memory init = abi.encodeWithSignature(
@@ -106,11 +106,11 @@ contract DistributionManagerTimelockTest is Test {
         arr[0] = IDistributionStrategy(s);
     }
 
-    // ============ initial wiring window ============
+    // ============ default: no delay ============
 
-    function test_FreshManager_SettersImmediateDuringWiring() public {
+    function test_FreshManager_NoDelay_SettersImmediate() public {
         BaseDistributionManager dm = _freshBaseDM();
-        assertTrue(dm.wiringOpen(), "fresh deployment starts open");
+        assertEq(dm.configDelay(), 0, "opt-in: no delay by default");
 
         dm.setDistributionStrategy(address(0x51));
         dm.setVotingModule(address(0x52));
@@ -118,10 +118,56 @@ contract DistributionManagerTimelockTest is Test {
         assertEq(address(dm.votingModule()), address(0x52));
     }
 
-    function test_FinalizeWiring_ClosesImmediateSetters() public {
+    function test_NoDelay_SchedulingReverts() public {
         BaseDistributionManager dm = _freshBaseDM();
-        dm.finalizeWiring();
-        assertFalse(dm.wiringOpen());
+        vm.expectRevert(AbstractDistributionManager.NoTimelock.selector);
+        dm.scheduleDistributionStrategy(address(0x51));
+        vm.expectRevert(AbstractDistributionManager.NoTimelock.selector);
+        dm.scheduleVotingModule(address(0x52));
+    }
+
+    function test_DefaultDeploy_HasNoDelay_OwnerSettersImmediate() public {
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("default", 0));
+        BaseDistributionManager dm = BaseDistributionManager(i.distributionManager);
+        assertEq(dm.configDelay(), 0);
+        assertEq(dm.owner(), OWNER);
+
+        vm.prank(OWNER);
+        dm.setDistributionStrategy(address(0x5EED));
+        assertEq(address(dm.distributionStrategy()), address(0x5EED));
+    }
+
+    // ============ enabling / raising the delay ============
+
+    function test_IncreaseConfigDelay_OnlyOwner_OneWay_Capped() public {
+        BaseDistributionManager dm = _freshBaseDM();
+
+        vm.prank(ANYONE);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, ANYONE));
+        dm.increaseConfigDelay(DELAY);
+
+        uint256 max = dm.MAX_CONFIG_DELAY();
+        vm.expectRevert(AbstractDistributionManager.InvalidConfigDelay.selector);
+        dm.increaseConfigDelay(max + 1);
+        vm.expectRevert(AbstractDistributionManager.InvalidConfigDelay.selector);
+        dm.increaseConfigDelay(0);
+
+        dm.increaseConfigDelay(7 days);
+        assertEq(dm.configDelay(), 7 days);
+
+        // Never lowered, never re-set to the same value.
+        vm.expectRevert(AbstractDistributionManager.InvalidConfigDelay.selector);
+        dm.increaseConfigDelay(1 days);
+        vm.expectRevert(AbstractDistributionManager.InvalidConfigDelay.selector);
+        dm.increaseConfigDelay(7 days);
+
+        dm.increaseConfigDelay(max);
+        assertEq(dm.configDelay(), max);
+    }
+
+    function test_DelayEnabled_ImmediateSettersRevert() public {
+        BaseDistributionManager dm = _freshBaseDM();
+        dm.increaseConfigDelay(DELAY);
 
         vm.expectRevert(AbstractDistributionManager.TimelockRequired.selector);
         dm.setDistributionStrategy(ATTACKER_STRATEGY);
@@ -129,31 +175,12 @@ contract DistributionManagerTimelockTest is Test {
         dm.setVotingModule(ATTACKER_STRATEGY);
     }
 
-    function test_FinalizeWiring_OnlyOwner() public {
-        BaseDistributionManager dm = _freshBaseDM();
-        vm.prank(ANYONE);
-        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, ANYONE));
-        dm.finalizeWiring();
-    }
+    // ============ deployer opt-in ============
 
-    /// Instances upgraded through the beacon have no wiringOpen flag in storage (reads false),
-    /// so the timelock applies to them without any action from the owner.
-    function test_UpgradedInstance_StorageWithoutFlag_IsTimelocked() public {
-        BaseDistributionManager dm = _freshBaseDM();
-        // Field 7 of the struct packs wiringOpen + pendingVotingModule; zero it as pre-upgrade storage.
-        vm.store(address(dm), bytes32(uint256(DM_STORAGE) + 7), bytes32(0));
-        assertFalse(dm.wiringOpen());
-
-        vm.expectRevert(AbstractDistributionManager.TimelockRequired.selector);
-        dm.setDistributionStrategy(ATTACKER_STRATEGY);
-    }
-
-    // ============ deployer-produced instances ============
-
-    function test_DeployedInstance_OwnerCannotSwapStrategyInstantly() public {
-        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("prop", 0));
+    function test_DeployWithDelay_OwnerCannotSwapStrategyInstantly() public {
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("prop", 0), DELAY);
         BaseDistributionManager dm = BaseDistributionManager(i.distributionManager);
-        assertFalse(dm.wiringOpen(), "deployer closes the wiring window");
+        assertEq(dm.configDelay(), DELAY, "deployer enabled the delay");
         assertEq(dm.owner(), OWNER);
 
         vm.startPrank(OWNER);
@@ -165,10 +192,10 @@ contract DistributionManagerTimelockTest is Test {
         assertEq(address(dm.distributionStrategy()), i.distributionStrategy, "strategy unchanged");
     }
 
-    function test_DeployedMultiInstance_OwnerCannotSwapStrategiesInstantly() public {
-        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("equal", 1));
+    function test_DeployWithDelay_Multi_OwnerCannotSwapStrategiesInstantly() public {
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("equal", 1), DELAY);
         MultiStrategyDistributionManager dm = MultiStrategyDistributionManager(i.distributionManager);
-        assertFalse(dm.wiringOpen());
+        assertEq(dm.configDelay(), DELAY);
 
         vm.prank(OWNER);
         vm.expectRevert(AbstractDistributionManager.TimelockRequired.selector);
@@ -176,18 +203,24 @@ contract DistributionManagerTimelockTest is Test {
         assertEq(address(dm.strategies(0)), i.distributionStrategy, "strategy unchanged");
     }
 
+    function test_DeployWithDelay_AboveMaxReverts() public {
+        uint256 tooLong = 91 days;
+        vm.expectRevert(AbstractDistributionManager.InvalidConfigDelay.selector);
+        deployer.deploy(_params("toolong", 0), tooLong);
+    }
+
     // ============ schedule / execute / cancel: single strategy ============
 
     function test_ScheduleStrategy_ExecutesOnlyAfterDelay_ByAnyone() public {
-        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("sched", 0));
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("sched", 0), DELAY);
         BaseDistributionManager dm = BaseDistributionManager(i.distributionManager);
 
         vm.prank(OWNER);
         dm.scheduleDistributionStrategy(address(0x5EED));
         assertEq(address(dm.pendingStrategy()), address(0x5EED));
-        assertEq(dm.pendingStrategyEta(), block.timestamp + dm.CONFIG_DELAY());
+        assertEq(dm.pendingStrategyEta(), block.timestamp + DELAY);
 
-        vm.warp(block.timestamp + dm.CONFIG_DELAY() - 1);
+        vm.warp(block.timestamp + DELAY - 1);
         vm.prank(ANYONE);
         vm.expectRevert(AbstractDistributionManager.TimelockNotElapsed.selector);
         dm.executeDistributionStrategy();
@@ -204,7 +237,7 @@ contract DistributionManagerTimelockTest is Test {
     }
 
     function test_ScheduleStrategy_OnlyOwner_NonZero() public {
-        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("guards", 0));
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("guards", 0), DELAY);
         BaseDistributionManager dm = BaseDistributionManager(i.distributionManager);
 
         vm.prank(ANYONE);
@@ -217,7 +250,7 @@ contract DistributionManagerTimelockTest is Test {
     }
 
     function test_CancelStrategy_OnlyOwner_ClearsPending() public {
-        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("cancel", 0));
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("cancel", 0), DELAY);
         BaseDistributionManager dm = BaseDistributionManager(i.distributionManager);
 
         vm.prank(OWNER);
@@ -231,7 +264,7 @@ contract DistributionManagerTimelockTest is Test {
         dm.cancelDistributionStrategy();
         assertEq(dm.pendingStrategyEta(), 0);
 
-        vm.warp(block.timestamp + dm.CONFIG_DELAY());
+        vm.warp(block.timestamp + DELAY);
         vm.expectRevert(AbstractDistributionManager.NothingScheduled.selector);
         dm.executeDistributionStrategy();
         assertEq(address(dm.distributionStrategy()), i.distributionStrategy, "unchanged after cancel");
@@ -242,12 +275,12 @@ contract DistributionManagerTimelockTest is Test {
     }
 
     function test_RescheduleStrategy_RestartsDelay() public {
-        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("resched", 0));
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("resched", 0), DELAY);
         BaseDistributionManager dm = BaseDistributionManager(i.distributionManager);
 
         vm.prank(OWNER);
         dm.scheduleDistributionStrategy(address(0x5EED));
-        vm.warp(block.timestamp + dm.CONFIG_DELAY() - 1);
+        vm.warp(block.timestamp + DELAY - 1);
         vm.prank(OWNER);
         dm.scheduleDistributionStrategy(ATTACKER_STRATEGY);
 
@@ -259,7 +292,7 @@ contract DistributionManagerTimelockTest is Test {
     // ============ schedule / execute / cancel: voting module ============
 
     function test_ScheduleVotingModule_ExecutesAfterDelay() public {
-        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("vm", 0));
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("vm", 0), DELAY);
         AbstractDistributionManager dm = AbstractDistributionManager(i.distributionManager);
 
         vm.prank(OWNER);
@@ -269,7 +302,7 @@ contract DistributionManagerTimelockTest is Test {
         vm.expectRevert(AbstractDistributionManager.TimelockNotElapsed.selector);
         dm.executeVotingModule();
 
-        vm.warp(block.timestamp + dm.CONFIG_DELAY());
+        vm.warp(block.timestamp + DELAY);
         vm.prank(ANYONE);
         dm.executeVotingModule();
         assertEq(address(dm.votingModule()), address(0x707E));
@@ -278,7 +311,7 @@ contract DistributionManagerTimelockTest is Test {
     }
 
     function test_CancelVotingModule_OnlyOwner() public {
-        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("vmc", 0));
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("vmc", 0), DELAY);
         AbstractDistributionManager dm = AbstractDistributionManager(i.distributionManager);
 
         vm.prank(OWNER);
@@ -289,7 +322,7 @@ contract DistributionManagerTimelockTest is Test {
 
         vm.prank(OWNER);
         dm.cancelVotingModule();
-        vm.warp(block.timestamp + dm.CONFIG_DELAY());
+        vm.warp(block.timestamp + DELAY);
         vm.expectRevert(AbstractDistributionManager.NothingScheduled.selector);
         dm.executeVotingModule();
         assertEq(address(dm.votingModule()), i.votingModule);
@@ -298,7 +331,7 @@ contract DistributionManagerTimelockTest is Test {
     // ============ schedule / execute / cancel: strategy set ============
 
     function test_ScheduleStrategies_ValidatesAndExecutesAfterDelay() public {
-        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("multi", 2));
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("multi", 2), DELAY);
         MultiStrategyDistributionManager dm = MultiStrategyDistributionManager(i.distributionManager);
 
         vm.startPrank(OWNER);
@@ -315,7 +348,7 @@ contract DistributionManagerTimelockTest is Test {
         vm.expectRevert(AbstractDistributionManager.TimelockNotElapsed.selector);
         dm.executeStrategies();
 
-        vm.warp(block.timestamp + dm.CONFIG_DELAY());
+        vm.warp(block.timestamp + DELAY);
         vm.prank(ANYONE);
         dm.executeStrategies();
         assertEq(dm.getStrategyCount(), 1);
@@ -325,7 +358,7 @@ contract DistributionManagerTimelockTest is Test {
     }
 
     function test_CancelStrategies_OnlyOwner() public {
-        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("multic", 1));
+        CrowdStakeDeployer.Instance memory i = deployer.deploy(_params("multic", 1), DELAY);
         MultiStrategyDistributionManager dm = MultiStrategyDistributionManager(i.distributionManager);
 
         vm.prank(OWNER);
@@ -336,7 +369,7 @@ contract DistributionManagerTimelockTest is Test {
 
         vm.prank(OWNER);
         dm.cancelStrategies();
-        vm.warp(block.timestamp + dm.CONFIG_DELAY());
+        vm.warp(block.timestamp + DELAY);
         vm.expectRevert(AbstractDistributionManager.NothingScheduled.selector);
         dm.executeStrategies();
         assertEq(address(dm.strategies(0)), i.distributionStrategy);

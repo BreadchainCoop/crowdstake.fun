@@ -135,13 +135,13 @@ contract MultiStrategyDistributionManager is AbstractDistributionManager, Reentr
         emit StrategiesInitialized(_strategies);
     }
 
-    /// @notice Replaces the configured strategy set immediately (initial wiring only).
+    /// @notice Replaces the configured strategy set immediately (only while no config delay is enabled).
     /// @dev Mirrors {BaseDistributionManager-setDistributionStrategy}: lets a deployer wire
     ///      strategies after both this manager and its strategies exist (the strategies
     ///      reference this manager at their own init, so they must be deployed afterwards).
-    ///      After {finalizeWiring}, use {scheduleStrategies} / {executeStrategies}.
+    ///      Once a config delay is enabled, use {scheduleStrategies} / {executeStrategies}.
     /// @param _strategies The new, non-empty strategy set (no zero addresses).
-    function setStrategies(IDistributionStrategy[] calldata _strategies) external onlyOwner onlyDuringWiring {
+    function setStrategies(IDistributionStrategy[] calldata _strategies) external onlyOwner onlyWithoutDelay {
         _validateStrategies(_strategies);
         MultiStrategyDistributionManagerStorage storage $ = _getMultiStrategyDistributionManagerStorage();
         delete $.strategies;
@@ -151,7 +151,7 @@ contract MultiStrategyDistributionManager is AbstractDistributionManager, Reentr
         emit StrategiesSet(_strategies);
     }
 
-    /// @notice Schedules a strategy set change, applicable after CONFIG_DELAY
+    /// @notice Schedules a strategy set change, applicable after {configDelay} (requires a delay)
     /// @dev Replaces any change already scheduled (restarting the delay)
     /// @param _strategies The new, non-empty strategy set (no zero addresses).
     function scheduleStrategies(IDistributionStrategy[] calldata _strategies) external onlyOwner {
@@ -161,7 +161,7 @@ contract MultiStrategyDistributionManager is AbstractDistributionManager, Reentr
         for (uint256 i = 0; i < _strategies.length; i++) {
             $.pendingStrategies.push(_strategies[i]);
         }
-        uint256 eta = block.timestamp + CONFIG_DELAY;
+        uint256 eta = _scheduleEta();
         $.pendingStrategiesEta = eta;
         emit StrategiesScheduled(_strategies, eta);
     }
