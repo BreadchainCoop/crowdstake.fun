@@ -62,6 +62,7 @@ contract SexyDaiYield is AbstractToken {
     // not part of BreadKitToken interface as may not be safe for all breadkit token types
     function rescueToken(address tok_, uint256 amount_) external onlyOwner {
         if (tok_ == address(SEXY_DAI)) revert IsCollateral();
+        if (tok_ == address(WX_DAI)) _consumeOutflow(amount_);
         IERC20(tok_).safeTransfer(owner(), amount_);
     }
 }

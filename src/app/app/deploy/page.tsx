@@ -49,6 +49,10 @@ import {
 import { MAX_POINTS } from "@/lib/constants";
 import { isValidImageUri } from "@/lib/metadata";
 import { SafeImage } from "@/components/dapp/safe-image";
+import {
+  ALPHA_DEPLOYMENT_BLOCKED,
+  ALPHA_DEPLOYMENT_NOTICE,
+} from "@/lib/alpha-policy";
 import { ChainSelect } from "./_components/chain-select";
 import { ChainChecklist } from "./_components/chain-checklist";
 import { FamilySuccessCard } from "./_components/family-success-card";
@@ -361,6 +365,7 @@ function DeployForm() {
     address?.toLowerCase() !== extend.creator.toLowerCase();
 
   const commonValid =
+    !ALPHA_DEPLOYMENT_BLOCKED &&
     name.trim().length > 0 &&
     // Pools have no ticker of their own — the symbol field is hidden.
     (!issueToken || symbol.trim().length > 0) &&
@@ -510,6 +515,11 @@ function DeployForm() {
           record left the mode at its default, and deploying pool-mode siblings
           would derive a different familyId and overwrite the one-slot pending
           record. hydrateFamilyForm repopulates every field and locks the salt. */}
+      {ALPHA_DEPLOYMENT_BLOCKED && (
+        <div role="status" className="mb-4">
+          <Body>{ALPHA_DEPLOYMENT_NOTICE}</Body>
+        </div>
+      )}
       <PendingFamilyResume onResume={hydrateFamilyForm} />
 
       {extend && (
@@ -952,7 +962,7 @@ function FamilyDeploySection({
       <ChainChecklist
         rows={family.rows}
         cycleSeconds={cycleSeconds}
-        busy={family.anyBusy}
+        busy={family.anyBusy || ALPHA_DEPLOYMENT_BLOCKED}
         onDeploy={(c) => void family.deployChain(c)}
         onSkip={family.skipChain}
         onUnskip={family.unskipChain}

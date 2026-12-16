@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
 import {IStakePool} from "../../interfaces/IStakePool.sol";
 import {IVotesCheckpoints} from "../../interfaces/IVotesCheckpoints.sol";
 import {Checkpoints} from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
@@ -195,6 +197,7 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
         if (amount_ == 0) revert MintZero();
         _depositLedger(receiver_, amount_);
         _deposit(amount_);
+        _checkBacking();
     }
 
     /// @notice Records a deposit of native ETH for `receiver_` (native path).
@@ -203,6 +206,7 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
         if (msg.value == 0) revert MintZero();
         _depositLedger(receiver_, msg.value);
         _depositNative(msg.value);
+        _checkBacking();
     }
 
     /// @notice Burns `amount_` of the caller's ledger balance and remits the underlying to `receiver_`.
@@ -210,7 +214,9 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
     function burn(uint256 amount_, address receiver_) external virtual {
         if (amount_ == 0) revert BurnZero();
         _withdrawLedger(msg.sender, amount_);
+        _consumeOutflow(amount_);
         _remit(receiver_, amount_);
+        _checkBacking();
         emit Withdrawn(receiver_, amount_);
     }
 
@@ -218,7 +224,7 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
 
     /// @notice Unclaimed donated yield — the pool the yield claimer can distribute (AbstractToken.sol:368).
     function yieldAccrued() external view returns (uint256) {
-        return _donatedYieldAccrued();
+        return _distributionYieldAccrued();
     }
 
     /// @notice Total unclaimed vault surplus: donated pool plus all kept shares (AbstractToken.sol:373).
@@ -230,23 +236,25 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
     /// @dev Mirrors AbstractToken.claimYield (AbstractToken.sol:232) but pays the underlying by
     ///      redeeming from the vault instead of minting pool balance. Only the donated portion is
     ///      claimable here; holders' kept shares stay reserved for them.
-    /// @dev INVARIANT: assumes the yield vault is a standard ERC-4626 that rounds convertToAssets
-    ///      DOWN and previewWithdraw UP (sDAI and Morpho conform). yieldAccrued() values the
-    ///      position via the round-down convertToAssets, and _claimUnderlying withdraws exactly
-    ///      `amount_`; because the accrued figure never over-counts, a claim can always be satisfied
-    ///      by a round-up-cost withdraw. A vault that rounds the other way could report more accrued
-    ///      than is withdrawable and brick claims — do NOT wire such a vault in as the yield source.
+    /// @dev Requires a supported, honest ERC-4626 vault. A round-up withdrawal share cost can
+    ///      reduce remaining backing by a rounding unit even when convertToAssets rounds down.
+    ///      Alpha implementations additionally check post-operation principal backing; ordinary
+    ///      implementations preserve their historical behavior. Interface compliance alone does
+    ///      not establish fees, liquidity, asset behavior or dated yield accrual.
     function claimYield(uint256 amount_, address receiver_) external virtual {
         AbstractStakePoolStorage storage $ = _getAbstractStakePoolStorage();
         if (msg.sender != $.yieldClaimer) revert OnlyClaimer();
         if (amount_ == 0) revert ClaimZero();
         _accrueGlobalYield();
-        uint256 yield = _donatedYieldAccrued();
+        uint256 yield = _distributionYieldAccrued();
         if (yield == 0) revert YieldInsufficient();
         if (yield < amount_) revert YieldInsufficient();
+        _consumeDistributionYield(amount_);
 
         // Redeem the underlying from the vault to the receiver (vs. AbstractToken minting).
+        _consumeOutflow(amount_);
         _claimUnderlying(receiver_, amount_);
+        _checkBacking();
         // The claim consumed vault surplus; keep the high-water mark in sync (AbstractToken.sol:244).
         _getYieldSplitStorage().accountedYield -= amount_;
 
@@ -283,7 +291,7 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
         uint256 acc = _simulatedAccYieldPerToken();
         uint256 idx = $.index[account_];
         if (acc > idx) {
-            kept += balanceOf(account_) * (acc - idx) / YIELD_PRECISION * bps / YIELD_SPLIT_BPS;
+            kept += Math.mulDiv(balanceOf(account_), acc - idx, YIELD_PRECISION) * bps / YIELD_SPLIT_BPS;
         }
         return kept;
     }
@@ -292,18 +300,30 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
     /// @dev Mirrors AbstractToken.claimKeptYield (AbstractToken.sol:288) but pays the underlying
     ///      by redeeming from the vault instead of minting pool balance. Settlement point.
     function claimKeptYield(address receiver_) external {
+        _claimKeptYield(receiver_, type(uint256).max);
+    }
+
+    /// @notice Claims up to maxAmount_ of personal yield; supports bounded custody outflows.
+    function claimKeptYield(address receiver_, uint256 maxAmount_) external {
+        _claimKeptYield(receiver_, maxAmount_);
+    }
+
+    function _claimKeptYield(address receiver_, uint256 maxAmount_) internal {
         YieldSplitStorage storage $ = _getYieldSplitStorage();
         _accrueGlobalYield();
         _settleAndDetach(msg.sender);
         _attach(msg.sender);
 
         uint256 amount = $.keptYield[msg.sender];
+        if (amount > maxAmount_) amount = maxAmount_;
         if (amount == 0) revert ClaimZero();
         if (_yieldAccrued() < amount) revert YieldInsufficient();
-        $.keptYield[msg.sender] = 0;
+        $.keptYield[msg.sender] -= amount;
         $.keptYieldTotal -= amount;
 
+        _consumeOutflow(amount);
         _claimUnderlying(receiver_, amount);
+        _checkBacking();
         // The claim consumed vault surplus; keep the high-water mark in sync (AbstractToken.sol:303).
         $.accountedYield -= amount;
 
@@ -451,6 +471,18 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
         .checkpoints[account].push(SafeCast.toUint48(block.number), SafeCast.toUint208(balance));
     }
 
+    // Custody policy extension points. Existing implementations retain their behavior.
+    // Alpha implementations enforce policy here, independently of manager/cycle settings.
+    function _distributionYieldAccrued() internal view virtual returns (uint256) {
+        return _donatedYieldAccrued();
+    }
+
+    function _consumeDistributionYield(uint256) internal virtual {}
+
+    function _consumeOutflow(uint256) internal virtual {}
+
+    function _checkBacking() internal view virtual {}
+
     // ============ Yield Split Internals (ported verbatim from AbstractToken.sol:381-452) ============
 
     /// @dev Attributes fresh vault surplus to current holders via the accumulator (AbstractToken.sol:381).
@@ -461,7 +493,7 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
         if (raw <= accounted) return;
         uint256 supply = totalSupply();
         if (supply > 0) {
-            $.accYieldPerToken += (raw - accounted) * YIELD_PRECISION / supply;
+            $.accYieldPerToken += Math.mulDiv(raw - accounted, YIELD_PRECISION, supply);
         }
         $.accountedYield = raw;
     }
@@ -474,7 +506,7 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
         uint256 accounted = $.accountedYield;
         uint256 supply = totalSupply();
         if (raw > accounted && supply > 0) {
-            acc += (raw - accounted) * YIELD_PRECISION / supply;
+            acc += Math.mulDiv(raw - accounted, YIELD_PRECISION, supply);
         }
     }
 
@@ -498,7 +530,7 @@ abstract contract AbstractStakePool is IStakePool, IVotesCheckpoints, Initializa
         uint256 acc = $.accYieldPerToken;
         uint256 idx = $.index[account_];
         if (acc > idx) {
-            uint256 kept = balance * (acc - idx) / YIELD_PRECISION * bps / YIELD_SPLIT_BPS;
+            uint256 kept = Math.mulDiv(balance, acc - idx, YIELD_PRECISION) * bps / YIELD_SPLIT_BPS;
             if (kept > 0) {
                 $.keptYield[account_] += kept;
                 $.keptYieldTotal += kept;

@@ -43,7 +43,15 @@ jobs:
           forge build --sizes
         id: build
 
+      # This defensive alpha review is offline-only; keep fork/RPC access out of its CI.
+      - name: Run offline alpha tests
+        if: github.event_name == 'pull_request' && github.head_ref == 'alpha/defensive-custody-review'
+        run: |
+          forge test --no-match-contract '^(BreadKitTest|AdminRecipientRegistryTest|RecipientRegistryTest|VotingRecipientRegistryTest)$' -vvv
+        id: test-alpha
+
       - name: Run Forge tests
+        if: github.event_name != 'pull_request' || github.head_ref != 'alpha/defensive-custody-review'
         run: |
           forge test -vvv
         env:

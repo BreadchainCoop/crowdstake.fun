@@ -76,6 +76,7 @@ contract StableYield is AbstractToken {
     /// @notice Rescue tokens accidentally sent here — never the vault collateral.
     function rescueToken(address tok_, uint256 amount_) external onlyOwner {
         if (tok_ == address(YIELD_VAULT)) revert IsCollateral();
+        if (tok_ == address(ASSET)) _consumeOutflow(amount_);
         IERC20(tok_).safeTransfer(owner(), amount_);
     }
 }
