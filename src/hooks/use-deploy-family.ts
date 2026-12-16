@@ -5,6 +5,10 @@ import { zeroAddress, type Address, type Hex } from "viem";
 import { useAccount } from "wagmi";
 import { deployerAbi } from "@/lib/abis";
 import { CHAINS } from "@/lib/chains";
+import {
+  ALPHA_DEPLOYMENT_BLOCKED,
+  ALPHA_DEPLOYMENT_NOTICE,
+} from "@/lib/alpha-policy";
 import { publicClientFor, type InstanceAddresses } from "@/lib/instance";
 import { parseTxError } from "@/hooks/use-tx";
 import { useWalletActions } from "@/components/wallet/wallet-actions";
@@ -251,6 +255,10 @@ export function useDeployFamily(config: FamilyDeployConfig | null) {
   /** Deploy (or resume) one chain. Independent + retryable per row. */
   const deployChain = useCallback(
     async (chainId: number) => {
+      if (ALPHA_DEPLOYMENT_BLOCKED) {
+        patchRow(chainId, { state: "failed", error: ALPHA_DEPLOYMENT_NOTICE });
+        return;
+      }
       const cfg = configRef.current;
       const deployer = CHAINS[chainId]?.deployer;
       if (!cfg || !familyId || !deployer) return;

@@ -105,6 +105,7 @@ contract PoolNativeYield is AbstractStakePool {
     /// @notice Rescue tokens accidentally sent here — never the vault collateral.
     function rescueToken(address tok_, uint256 amount_) external onlyOwner {
         if (tok_ == address(SEXY_DAI)) revert IsCollateral();
+        if (tok_ == address(WX_DAI)) _consumeOutflow(amount_);
         IERC20(tok_).safeTransfer(owner(), amount_);
     }
 }

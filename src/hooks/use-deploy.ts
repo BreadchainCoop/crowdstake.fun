@@ -16,6 +16,10 @@ import {
 } from "wagmi";
 import { deployerAbi } from "@/lib/abis";
 import { CHAINS } from "@/lib/chains";
+import {
+  ALPHA_DEPLOYMENT_BLOCKED,
+  assertAlphaDeploymentReady,
+} from "@/lib/alpha-policy";
 import { parseTxError } from "@/hooks/use-tx";
 import { useWalletActions } from "@/components/wallet/wallet-actions";
 import type { InstanceAddresses } from "@/lib/instance";
@@ -175,6 +179,7 @@ export function useDeployInstance() {
   );
 
   const deploy = async (p: DeployParams) => {
+    assertAlphaDeploymentReady();
     if (!deployer) {
       throw new Error(
         `${cfg?.chain.name ?? `chain ${chainId}`} isn't supported for deploys yet — switch to a supported chain.`,
@@ -239,7 +244,7 @@ export function useDeployInstance() {
     /** The chain the instance is being deployed on (the wallet's chain). */
     chainId,
     /** Whether this chain has a deployer (else deploys are unavailable). */
-    canDeploy: Boolean(deployer),
+    canDeploy: Boolean(deployer) && !ALPHA_DEPLOYMENT_BLOCKED,
     status,
     isBusy: isSigning || isConfirming,
     isSuccess,

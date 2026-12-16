@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
 import {IToken} from "../interfaces/IToken.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Ownable} from "@solady/contracts/auth/Ownable.sol";
@@ -200,6 +202,7 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
         _mintAndDelegate(receiver_, amount_);
 
         _deposit(amount_);
+        _checkBacking();
     }
 
     /// @notice Mints tokens to the receiver by depositing native ETH
@@ -210,6 +213,7 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
         _mintAndDelegate(receiver_, msg.value);
 
         _depositNative(msg.value);
+        _checkBacking();
     }
 
     /// @notice Burns tokens from the caller and remits the underlying collateral to the receiver
@@ -219,7 +223,9 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
         if (amount_ == 0) revert BurnZero();
         _burn(msg.sender, amount_);
 
+        _consumeOutflow(amount_);
         _remit(receiver_, amount_);
+        _checkBacking();
 
         emit Burned(receiver_, amount_);
     }
@@ -234,15 +240,17 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
         if (msg.sender != $.yieldClaimer) revert OnlyClaimer();
         if (amount_ == 0) revert ClaimZero();
         _accrueGlobalYield();
-        uint256 yield = _donatedYieldAccrued();
+        uint256 yield = _distributionYieldAccrued();
         if (yield == 0) revert YieldInsufficient();
         if (yield < amount_) revert YieldInsufficient();
+        _consumeDistributionYield(amount_);
 
         _mint(receiver_, amount_);
         if (this.delegates(receiver_) == address(0)) _delegate(receiver_, receiver_);
         // The minted claim consumed vault surplus; keep the high-water mark in sync.
         _getYieldSplitStorage().accountedYield -= amount_;
 
+        _checkBacking();
         emit ClaimedYield(amount_);
     }
 
@@ -278,7 +286,7 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
         uint256 acc = _simulatedAccYieldPerToken();
         uint256 idx = $.index[account_];
         if (acc > idx) {
-            kept += balanceOf(account_) * (acc - idx) / YIELD_PRECISION * bps / YIELD_SPLIT_BPS;
+            kept += Math.mulDiv(balanceOf(account_), acc - idx, YIELD_PRECISION) * bps / YIELD_SPLIT_BPS;
         }
         return kept;
     }
@@ -286,15 +294,25 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
     /// @notice Claims the caller's kept yield, minting it as tokens to the receiver
     /// @param receiver_ Address to receive the minted yield tokens
     function claimKeptYield(address receiver_) external {
+        _claimKeptYield(receiver_, type(uint256).max);
+    }
+
+    /// @notice Claims up to maxAmount_ of personal yield; supports bounded custody outflows.
+    function claimKeptYield(address receiver_, uint256 maxAmount_) external {
+        _claimKeptYield(receiver_, maxAmount_);
+    }
+
+    function _claimKeptYield(address receiver_, uint256 maxAmount_) internal {
         YieldSplitStorage storage $ = _getYieldSplitStorage();
         _accrueGlobalYield();
         _settleAndDetach(msg.sender);
         _attach(msg.sender);
 
         uint256 amount = $.keptYield[msg.sender];
+        if (amount > maxAmount_) amount = maxAmount_;
         if (amount == 0) revert ClaimZero();
         if (_yieldAccrued() < amount) revert YieldInsufficient();
-        $.keptYield[msg.sender] = 0;
+        $.keptYield[msg.sender] -= amount;
         $.keptYieldTotal -= amount;
 
         _mint(receiver_, amount);
@@ -302,6 +320,7 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
         // The minted claim consumed vault surplus; keep the high-water mark in sync.
         $.accountedYield -= amount;
 
+        _checkBacking();
         emit KeptYieldClaimed(msg.sender, receiver_, amount);
     }
 
@@ -366,13 +385,25 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
     /// @dev Excludes holders' kept shares (settled and unsettled). Equals the full vault
     ///      surplus while no holder has set a nonzero yield split.
     function yieldAccrued() external view returns (uint256) {
-        return _donatedYieldAccrued();
+        return _distributionYieldAccrued();
     }
 
     /// @notice Returns the total unclaimed vault surplus: donated pool plus all kept shares
     function totalYieldAccrued() external view returns (uint256) {
         return _yieldAccrued();
     }
+
+    // Custody policy extension points. Existing implementations retain their behavior.
+    // Alpha implementations enforce policy here, independently of manager/cycle settings.
+    function _distributionYieldAccrued() internal view virtual returns (uint256) {
+        return _donatedYieldAccrued();
+    }
+
+    function _consumeDistributionYield(uint256) internal virtual {}
+
+    function _consumeOutflow(uint256) internal virtual {}
+
+    function _checkBacking() internal view virtual {}
 
     // ============ Yield Split Internals ============
 
@@ -385,7 +416,7 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
         if (raw <= accounted) return;
         uint256 supply = totalSupply();
         if (supply > 0) {
-            $.accYieldPerToken += (raw - accounted) * YIELD_PRECISION / supply;
+            $.accYieldPerToken += Math.mulDiv(raw - accounted, YIELD_PRECISION, supply);
         }
         $.accountedYield = raw;
     }
@@ -399,7 +430,7 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
         uint256 accounted = $.accountedYield;
         uint256 supply = totalSupply();
         if (raw > accounted && supply > 0) {
-            acc += (raw - accounted) * YIELD_PRECISION / supply;
+            acc += Math.mulDiv(raw - accounted, YIELD_PRECISION, supply);
         }
     }
 
@@ -427,7 +458,7 @@ abstract contract AbstractToken is ERC20VotesUpgradeable, Ownable, IToken {
         uint256 acc = $.accYieldPerToken;
         uint256 idx = $.index[account_];
         if (acc > idx) {
-            uint256 kept = balance * (acc - idx) / YIELD_PRECISION * bps / YIELD_SPLIT_BPS;
+            uint256 kept = Math.mulDiv(balance, acc - idx, YIELD_PRECISION) * bps / YIELD_SPLIT_BPS;
             if (kept > 0) {
                 $.keptYield[account_] += kept;
                 $.keptYieldTotal += kept;
